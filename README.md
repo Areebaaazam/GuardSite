@@ -1,0 +1,113 @@
+# GuardSite
+
+**Evidence before action.** GuardSite is Areeba Azam’s prototype for reviewing visual inspection claims in warehouses and construction environments. It compares two passes over a frame, records disagreements and links findings to the source pixels so a human can decide what deserves follow-up.
+
+[GitHub Pages demo (once deployed)](https://areebaaazam.github.io/GuardSite/) · [Run the local prototype](#run-the-local-prototype) · [Architecture](docs/ARCHITECTURE.md) · [Validation](docs/VALIDATION.md)
+
+Built by Areeba Azam · [LinkedIn](https://www.linkedin.com/in/areeba-azam-aa76ab358/) · [Portfolio](https://areebaaazam.github.io/areeba-portfolio/)
+
+## The demo: a missing pallet tag
+
+The sample claim is **“Zero QR tags are visible.”** Both OpenCV passes decoded the same tag, `SG-PALLET-042`, from an original 960 × 600 synthetic image. The two boxes overlap exactly in this sample (IoU **1.0**). That is enough to contradict zero in this frame. It is not a count of all inventory and is not a measured accuracy figure.
+
+The public site replays those saved results. Switch between the original frame, the original-color decode, the thresholded decode and the matched result, then download the JSON report or the input image. The two passes share a QR decoder; they differ only in preprocessing. No public visitor footage, uploads, cameras, model calls, inference service or account is involved.
+
+## System architecture
+
+```text
+Authorized image or short video
+          │
+          ├── Original bytes + SHA-256
+          │
+          ▼
+    Decoded/sampled frames
+          │
+          ├──── Pass A: original frame ──────┐
+          └──── Pass B: alternate preprocessing / detector ─┤
+                                                              ▼
+                        Class + overlapping boxes + QR payload check
+                                                              │
+                                                         Site policy
+                                                              │
+                                      Evidence + disagreement + report
+                                                              │
+                                                        Human review
+```
+
+| Layer | Implementation | Scope |
+| --- | --- | --- |
+| Public demo | HTML, CSS, JavaScript + exported synthetic evidence on GitHub Pages | Saved replay and JSON/input download only |
+| Local workspace | Browser UI + FastAPI + SQLite | Password-protected local accounts, site policies, run history and review |
+| Visual observations | Two bundled OpenCV HOG/SVM person detectors; QR decoder in two preprocessing paths | Missed observations and false positives are possible. The local app can configure separate, licensed YOLO models; no PPE weights or validated PPE results ship |
+| Adjudication | Same-class pairing, overlap, QR payload matching and bounded site rules | A supported finding is a review cue, not an enforcement or regulatory decision |
+| Local exports | PDF, CSV and JSON; original files and SHA-256 retained locally | Media stays on the machine unless exported or shared by the operator |
+| Local evaluation | User-labeled frame-level precision, recall, F1 and mean IoU | Scores describe those labeled frames, not general deployment performance |
+
+### Walkthrough
+
+1. **Submit:** Create a site and provide an authorized image or short clip, or start with the synthetic QR fixture.
+2. **Compare:** Inspect each pass and the matched boxes. When the passes disagree, leave the observation in the review queue.
+3. **Review:** Open the frame and provider details, add a human decision and export the evidence report. An unseen object is not proof of absence.
+
+## Run the local prototype
+
+**Windows (Python 3.12):** Open PowerShell in the extracted source and run `./setup.ps1`, then `./start.ps1`. If script execution is restricted, use the commands inside those files or the equivalent manual steps below.
+
+**Linux or macOS (Python 3.12):**
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m uvicorn backend.app:app --host 127.0.0.1 --port 8080
+```
+
+**Docker:** `docker compose up --build` uses local port 8080 and a named data volume. The Windows and Docker commands are supplied but were not exercised in this release.
+
+Open [http://127.0.0.1:8080](http://127.0.0.1:8080). Choose **Create a new workspace**, then **Run QR demo**. The local demo runs inference; the public replay does not. Real uploads stay out of demo totals. Webcam capture is manual and only sends a snapshot to the local app on explicit submission. Inventory reconciliation uses visible, matching QR items and an expected-item list, and does not mark obscured items absent.
+
+### Settings and deployment boundary
+
+`SITEGUARDS_DATA` selects a private storage directory. The optional `SITEGUARDS_PRIMARY_WEIGHTS` and `SITEGUARDS_VERIFIER_WEIGHTS` settings require distinct, trusted local weights and a compatible Ultralytics runtime. Model class names constrain which rules can run. The supplied backend is for local evaluation only. Do not deploy it to the public internet as-is, publish workplace footage, or use its output to make safety or disciplinary decisions. No worker identity recognition, live surveillance or automated enforcement is implemented.
+
+## Reproduce and test
+
+```sh
+python -m pip install -r requirements-test.txt
+node --check frontend/site.js
+python -m unittest discover -s tests -v
+python -m playwright install chromium
+python -m tests.browser_check
+python -m tools.generate_public_fixture demo
+python -m http.server 8000 --directory demo
+```
+
+Then open [http://127.0.0.1:8000](http://127.0.0.1:8000). The generator exports only the synthetic fixture and its QR outputs. It neither reads nor exports workspace footage.
+
+## Alert Lab
+
+[Open the Alert Lab on GitHub Pages when deployed](https://areebaaazam.github.io/GuardSite/alerts/) or choose **Alert Lab** in the local console. The lab needs no account and does not access private workspace data. In the extracted Pages ZIP, serve the directory over HTTP and open `/alerts/`. All inputs, recipients and actions are fixtures. No camera, microphone, files, live detectors, provider keys or external notifications are used.
+
+| Scenario | Replay rule | Simulated routing | Release boundary |
+| --- | --- | --- | --- |
+| Blocked zone | Starts on a synthetic CCTV observation with an exact zone; warning at 3 minutes and escalation at 10 continuously observed minutes | Shift supervisor; warning and escalation are distinct records | Fresh clearance stops the clock; lost visibility interrupts it without inferring safety |
+| Possible collapse | A fixture marks a person-down candidate in a camera view with no one else visible | On-site response lead and shift supervisor, immediately in simulation | Requires urgent human confirmation; not a diagnosis, model, or health monitoring service |
+| Camera-free freezer call | Hardwired inside call switch is the primary design input; mechanical inside release is not controlled by software. A consent-enabled edge help signal is only represented by an event | Safety desk and shift supervisor | No microphone recording, processing, retention or always-listening feature is implemented |
+| Camera or panel-link outage | No simulated heartbeat for 60 seconds | Site maintenance and shift supervisor | Restored heartbeat does not restore prior evidence or certify the area; fresh observation is needed |
+
+```text
+Scripted observations + heartbeats
+  → monotonic simulated clock
+  → source availability
+  → condition / timer rules
+  → severity + exact zone + simulated role routing
+  → acknowledgement and decision trail
+```
+
+Events at the same simulated second are evaluated as heartbeat → availability → observations → timers. A verified clear observation at exactly 10 minutes prevents escalation; stale visibility cannot prove clearance. Acknowledgement does not indicate that a hazard was resolved or anyone was dispatched. The state and journal live in browser memory and reset on reload or replay reset. The local inspection engine and its observation models are unchanged. This drill must not be installed or treated as a safety alarm system.
+
+Run the deterministic policy tests with `node --test tests/test_alert_lab.mjs`. The Alert Lab frontend also ships in `frontend/alerts/` for Docker/local use and in `demo/alerts/` for GitHub Pages.
+
+## Rights and permissions
+
+© 2026 Areeba Azam. All rights reserved for original GuardSite materials she owns. No open-source license is granted. See [LICENSE](LICENSE) for reuse terms; third-party tools, models and assets retain their existing terms.
