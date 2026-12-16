@@ -1,0 +1,219 @@
+"use strict";
+const $=(s,ctx=document)=>ctx.querySelector(s), $$=(s,ctx=document)=>[...ctx.querySelectorAll(s)];
+const e=v=>String(v??"").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;").replaceAll("'","&#39;");
+const status=x=>'<span class="status '+e(x)+'">'+e(String(x||"").replaceAll("_"," "))+'</span>';
+const title=(n,k,d,act="")=>'<div class="hero"><div><span class="kicker">'+e(k)+'</span><h1>'+e(n)+'</h1><p>'+e(d)+'</p></div>'+act+'</div>';
+const button=(label,attrs="",cls="")=>'<button class="'+cls+'" type="button" '+attrs+'>'+e(label)+'</button>';
+const names={overview:"Overview",workspace:"Inspection",incidents:"Review queue",sites:"Sites & policies",inventory:"Inventory",evaluation:"Evaluation",models:"System"};
+const mode={"construction":"Construction","warehouse":"Warehouse","industrial":"Industrial"};
+const steps=["Primary inspector","Independent verifier","Safety & policy","Contradiction check","Adjudication","Final report"];
+const empty=msg=>'<div class="empty">'+e(msg)+'</div>';
+const datetime=s=>new Date(s).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"});
+let state={page:"overview",demo:false,user:null,sites:[],runs:[],inspection:null,selected:null,frame:null,records:[],siteChoice:"",zonePoints:[],draw:false};
+let showRegister=false,socket=null,retimer=null,noticeTimer=null,stream=null,shot=null;
+function notice(msg){const t=$("#toast"); t.textContent=msg;t.hidden=false;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>t.hidden=true,5000);}
+async function api(path,opts={}){
+  if(opts.body && !(opts.body instanceof FormData) && typeof opts.body!=="string"){opts.headers={...opts.headers,"Content-Type":"application/json"};opts.body=JSON.stringify(opts.body);}
+  const r=await fetch("/api"+path,opts); const body=await r.json().catch(()=>({}));
+  if(!r.ok){let detail=body.detail;if(Array.isArray(detail))detail=detail.map(x=>x.msg).join("; ");throw Error(detail||"Request failed ("+r.status+")");}
+  return body;
+}
+async function refresh(){ [state.sites,state.runs]=await Promise.all([api("/sites"),api("/inspections?demo="+state.demo)]); }
+async function init(){try{const a=await api("/auth/me");await enter(a);}catch{display(false);}}
+function display(yes){$("#app").hidden=!yes;$("#login").hidden=yes;}
+async function enter(a){state.user=a.username;$("#userTag").textContent=a.username;display(true);await refresh();go("overview");}
+function authMode(){showRegister=!showRegister;$("#authTitle").textContent=showRegister?"Create workspace":"Sign in";$("#authGo").textContent=showRegister?"Create workspace":"Sign in";$("#authMode").textContent=showRegister?"Back to sign in":"Create a new workspace";$("#authHelp").textContent=showRegister?"Your media and reports are private to this local account.":"Access your sites and inspection history.";$("#invite").hidden=!showRegister;$("#authForm input[name=password]").autocomplete=showRegister?"new-password":"current-password";}
+$("#authMode").addEventListener("click",authMode);
+$("#authForm").addEventListener("submit",async ev=>{
+  ev.preventDefault();const f=new FormData(ev.currentTarget);const b=$("#authGo");b.disabled=true;
+  try{const a=await api("/auth/"+(showRegister?"register":"login"),{method:"POST",headers:f.get("invite")?{"x-siteguards-invite":f.get("invite")}:undefined,body:{username:f.get("username"),password:f.get("password")}});ev.target.reset();await enter(a);}catch(err){notice(err.message);}finally{b.disabled=false;}
+});
+$("#logout").addEventListener("click",async()=>{try{await api("/auth/logout",{method:"POST"}); stopCamera(); stopTracking(); state.user=null;state.inspection=null;display(false);}catch(err){notice(err.message);}});
+$("#theme").addEventListener("click",()=>{const v=document.documentElement.dataset.theme==="dark"?"light":"dark";document.documentElement.dataset.theme=v;localStorage.setItem("sg-theme",v);});
+if(["light","dark"].includes(localStorage.getItem("sg-theme")))document.documentElement.dataset.theme=localStorage.getItem("sg-theme");
+$("#topNew").addEventListener("click",()=>{state.inspection=null;go("workspace");});
+function stopCamera(){if(stream){stream.getTracks().forEach(t=>t.stop()); stream=null;}shot=null;}
+function stopTracking(){if(socket){socket.close();socket=null;}clearTimeout(retimer);}
+function go(page){stopCamera();if(page!=="workspace")stopTracking();state.page=page;render();if(page==="workspace"&&state.inspection&&["queued","running"].includes(state.inspection.state))track(state.inspection.id);window.scrollTo(0,0);}
+function sitesOptions(selected=""){return state.sites.map(s=>'<option value="'+e(s.id)+'" '+(s.id===selected?"selected":"")+'>'+e(s.name)+" · "+e(mode[s.mode])+'</option>').join("");}
+function bysite(id){return state.sites.find(x=>x.id===id);}
+function render(){ const m=$("#main"); $("#crumb").textContent=names[state.page]; for(const b of $$("[data-page]")) b.setAttribute("aria-current",b.dataset.page===state.page?"page":"false");
+  const view={overview,workspace,incidents,sites,inventory,evaluation,models};
+  m.innerHTML=view[state.page]();
+  if(state.page==="incidents")loadReviews();
+  if(state.page==="models")loadModels();
+}
+function overview(){
+  const launched=state.runs.length;const total=k=>state.runs.reduce((a,r)=>a+Number(r.totals[k]||0),0);
+  const stats=[["Inspections",launched],["Supported observations",total("supported")],["Contradicted claims",total("contradicted")],["Need human review",total("human_review")+total("insufficient_evidence")+total("partially_supported")]];
+  return title("Inspection overview","01 / SITUATION REPORT","Review your latest evidence and distinguish agreement, contradictions, and unresolved findings.",
+    '<div class="chip-row">'+button(state.demo?"See real uploads":"See synthetic runs",'data-cmd="toggleDemo"')+button("Run QR demo",'data-cmd="demo"',"primary")+"</div>")+
+    (state.demo?'<div class="callout warn"><b>Synthetic runs only.</b> The sample image is generated; detector outputs are computed live. These totals exclude real uploads.</div>':'<div class="callout"><b>Real uploads only.</b> Synthetic demo runs never count in this view. Data reflects up to 100 recent inspections.</div>')+
+    '<div class="stats">'+stats.map(([label,n])=>'<div class="panel"><span class="mono muted">'+e(label)+'</span><strong>'+n+'</strong></div>').join("")+'</div>'+
+    '<div class="panel"><div class="subhead"><h2>Recent inspections</h2><span class="tag">'+(state.demo?"DEMO DATA":"LOCAL DATA")+'</span></div>'+
+    (launched?'<div class="table-scroll"><table class="table"><thead><tr><th>Evidence source</th><th>Site</th><th>State</th><th>Time</th></tr></thead><tbody>'+state.runs.map(r=>'<tr><td>'+button(r.filename,'data-run="'+e(r.id)+'"',"textbutton")+'</td><td>'+e(bysite(r.site)?.name||(r.demo?"Synthetic fixture":"Site"))+'</td><td>'+status(r.state)+'</td><td>'+e(datetime(r.created))+'</td></tr>').join("")+'</tbody></table></div>':empty("No inspections yet. Create a site, upload media, or run the synthetic QR demo."))+'</div>';
+}
+function workspace(){
+  return state.inspection?resultView(state.inspection):
+  title("New inspection","02 / EVIDENCE INTAKE","Start with an image or a short recorded clip. The verifier scans the source without seeing the primary conclusions.",
+  button("Run synthetic QR demo",'data-cmd="demo"'))+
+  (state.sites.length?
+    '<form id="upForm" class="panel autoform"><div class="subhead"><h2>Source and site</h2><span class="tag">REAL UPLOAD</span></div>'+
+    '<div class="inline"><label>Inspection site<select name="site_id" required>'+sitesOptions(state.siteChoice)+'</select></label><label>Zone name<input name="zone" maxlength="80" placeholder="Aisle 04" value="Unspecified"></label></div>'+
+    '<div class="inline"><label>Source label<input name="source" maxlength="80" value="Upload"></label><label>Media (JPEG, PNG, MP4)<input name="file" type="file" accept="image/jpeg,image/png,video/mp4"></label></div>'+
+    '<div class="chip-row">'+button("Start webcam preview",'data-cmd="camera"')+button("Capture snapshot",'data-cmd="capture" disabled')+button("Stop camera",'data-cmd="stopCamera" disabled')+'</div><video id="cam" class="cam" hidden playsinline autoplay muted></video><p id="shotState" class="muted padtop"></p>'+
+    '<div class="callout">Files up to 40 MiB, clips up to 3 minutes. Video analysis uses sampled frames, not continuous monitoring. A webcam image is only uploaded after you choose Inspect.</div>'+
+    '<h3>Compare a reported claim <small>(optional)</small></h3><label>Claim type<select name="type"><option value="none">None</option><option value="count">Exact object count in the first frame</option><option value="manual">Free-text note for human review</option></select></label>'+
+    '<div id="countFields" class="inline" hidden><label>Detector class<input name="count_label" placeholder="person or qr"></label><label>Reported visible count<input name="count" type="number" min="0" max="1000"></label></div><label id="noteField" hidden>Original note<textarea name="note" placeholder="Will be stored as untrusted text, not a model instruction."></textarea></label>'+
+    '<button class="primary" type="submit">Inspect evidence</button></form>':
+    '<div class="panel"><h2>Create a site first</h2><p class="muted">An inspection inherits the site’s selected mode and internal policies.</p>'+button("Configure a site",'data-page="sites"',"primary")+'</div>');
+}
+function resultView(r){
+ const ready=r.state==="complete"&&!!r.report;
+ const f=ready?(r.report.findings.find(x=>x.id===state.selected)||r.report.findings[0]):null;
+ if(f&&!state.selected)state.selected=f.id;
+ const frame=(r.frames||[]).find(x=>x.id===state.frame)||(r.frames||[]).find(x=>x.id===f?.evidence?.[0]?.frame_id)||(r.frames||[])[0];
+ const src=frame?.url || (r.mime!=="video/mp4"?r.original_url:null);
+ const rev=f&&!r.demo;
+ const overlays=(f?.evidence||[]).filter(x=>x.frame_id===frame?.id&&Array.isArray(x.box)).map((x,i)=>{
+   const [a,b,c,d]=x.box;
+   return '<div class="target '+(i%2?"alt":"")+'" style="left:'+(a*100)+'%;top:'+(b*100)+'%;width:'+((c-a)*100)+'%;height:'+((d-b)*100)+'%"><span>'+e(x.label)+'</span></div>';
+ }).join("");
+ const media=annotated=>src?'<div class="media-board" '+(annotated?'id="evidenceBoard"':"")+'><img src="'+e(src)+'" alt="'+(annotated?"Evidence with selected observation overlays":"Unannotated evidence frame")+'">'+(annotated?overlays+(state.draw?state.zonePoints.map(([x,y])=>'<i class="target alt" style="left:'+(x*100)+'%;top:'+(y*100)+'%;width:6px;height:6px"></i>').join(""):""):"")+'</div>':"Evidence will appear after decoding.";
+ const filters=(r.frames||[]).map(x=>'<option '+(x.id===frame?.id?"selected":"")+' value="'+e(x.id)+'">'+e("Frame "+x.number+" · "+x.timestamp+" s")+'</option>').join("");
+ return title(r.demo?"Synthetic QR inspection":"Inspection detail","02 / EVIDENCE WORKSPACE",r.filename+' · '+r.source+' · '+r.zone,
+ button("New inspection",'data-cmd="new"'))+
+ (r.demo?'<div class="callout warn"><b>Synthetic fixture.</b> The aisle image is synthetic and a deliberate zero-QR claim is supplied. Both QR detector passes process actual image pixels.</div>':'')+
+ (r.duplicate_of?'<div class="callout">A prior inspection used the same SHA-256. This run is recorded separately; no incidents were duplicated automatically.</div>':'')+
+ (r.error?'<div class="callout warn" role="alert">'+e(r.error)+'</div>':'')+
+ '<div class="panel"><div class="subhead"><h2>'+e(r.message||"Processing source")+'</h2>'+status(r.state)+'</div><div class="steps">'+steps.map((n,i)=>'<span class="'+(r.idx===i?"active":"")+'">'+e((i+1)+" / "+n)+'</span>').join("")+'</div></div>'+
+ '<div class="grid2 padtop"><section class="panel"><div class="subhead"><h2>Visual evidence</h2><a href="'+e(r.original_url)+'" target="_blank" rel="noopener">Open original</a></div>'+
+ (filters?'<label>Evidence frame<select id="frameSelect">'+filters+'</select></label>':'')+
+ '<div class="twoFrames"><div><div class="frame-label">ORIGINAL FRAME</div><div class="evidence">'+media(false)+'</div></div><div><div class="frame-label">SELECTED EVIDENCE</div><div class="evidence">'+media(true)+'</div></div></div>'+
+ (f?.evidence?.length?'<div class="padtop">'+f.evidence.map(ev=>'<div class="meta">'+e(ev.provider+" / "+ev.label+" / "+ev.timestamp+" s")+'</div>').join("")+'</div>':'')+
+ (!r.demo&&frame?'<div class="chip-row padtop">'+button(state.draw?"Cancel zone draw":"Draw a restricted zone",'data-cmd="drawZone"')+(state.draw?button("Save polygon ("+state.zonePoints.length+")",'data-cmd="saveZone" '+(state.zonePoints.length<3?"disabled":""),"primary"):"")+'</div>'+(state.draw?'<small>Click 3 or more corners on the selected evidence frame. Use the textarea on Sites for keyboard entry. Applies to future inspections for this camera view.</small>':''):"")+
+ '<p class="meta padtop">Original SHA-256 / '+e(r.sha)+'</p></section>'+
+ '<section class="panel"><div class="subhead"><h2>Findings</h2><span class="tag">'+(ready?r.report.findings.length:0)+' RECORDED</span></div>'+
+ (ready?'<div class="findings-scroll">'+(r.report.findings.length?r.report.findings.map(q=>'<article class="finding" aria-selected="'+(q.id===f?.id)+'"><div class="chip-row">'+status(q.status)+(q.severity?'<span class="severity">'+e(q.severity)+'</span>':'')+'</div><h3>'+e(q.label.replaceAll("_"," "))+'</h3><p>'+e(q.final)+'</p>'+button("Show this evidence",'data-finding="'+e(q.id)+'"',"quiet")+'</article>').join(""):empty("No localized findings. This does not show that the area is safe."))+'</div>':empty("Findings appear when processing completes."))+'</section></div>'+
+ (ready?'<div class="panel padtop"><div class="subhead"><h2>Agent execution</h2><span class="tag">ACTUAL RUN</span></div>'+r.report.notices.map(n=>'<div class="callout warn">'+e(n)+'</div>').join("")+
+ '<div class="agentlist">'+r.report.agents.map(a=>'<article class="agent">'+status(a.status)+' <small>'+e(a.ms)+" ms</small><b>"+e(a.name)+'</b><p>'+e(a.summary)+'</p><small>'+e(a.providers.join(" · "))+'</small>'+(a.errors||[]).map(x=>'<p role="alert">'+e(x)+'</p>').join("")+'</article>').join("")+'</div></div>'+
+ '<div class="grid2 padtop"><section class="panel"><h2>Inspection report</h2><p class="muted">'+e(r.report.statement)+'</p>'+(f?'<p><b>Before:</b> '+e(f.initial)+'</p><p><b>After:</b> '+e(f.final)+'</p>':'')+
+ (f?.policy?'<p><b>Internal rule:</b> '+e(f.policy.name+" v"+f.policy.version)+" · "+e(f.policy.reference)+'</p>':'')+
+ '<div class="actions">'+["pdf","csv","json"].map(fmt=>'<a class="button" href="/api/inspections/'+e(r.id)+'/export.'+fmt+'">'+fmt.toUpperCase()+'</a>').join("")+'</div>'+
+ '<details class="padtop" id="history"><summary>Review history</summary><div class="audit"></div></details></section>'+
+ '<section class="panel"><h2>Human review</h2>'+(rev?'<form id="reviewForm" data-id="'+e(f.id)+'"><label>Status<select name="status"><option>open</option><option>reviewed</option><option>resolved</option></select></label><label>Reviewer alias<input name="assignee" maxlength="80"></label><label>Evidence and corrective action notes<textarea name="note" required maxlength="1400"></textarea></label><button class="primary" type="submit">Save to review queue</button></form>':empty(r.demo?"Synthetic findings cannot write to the real incident queue.":"Select a finding to create a review."))+'</section></div>':'');
+}
+function sites(){const sel=bysite(state.siteChoice)||state.sites[0];if(sel)state.siteChoice=sel.id;
+ return title("Sites & policies","03 / OPERATING CONTEXT","Make site rules explicit. Each inspection records its own policy version and internal reference.")+
+ '<div class="grid2"><section class="panel"><h2>Create inspection site</h2><form id="siteForm"><label>Name<input required name="name" maxlength="100" placeholder="North warehouse"></label><label>Mode<select name="mode">'+Object.entries(mode).map(([k,v])=>'<option value="'+k+'">'+e(v)+'</option>').join("")+'</select></label><button class="primary" type="submit">Create site</button></form></section>'+
+ '<section class="panel"><h2>Site-specific rules</h2>'+(sel?'<label>Site<select id="siteChoice">'+sitesOptions(state.siteChoice)+'</select></label><form id="ruleForm"><label>Rules JSON (helmet or restricted_zone)<textarea name="rules" rows="7">'+e(JSON.stringify(sel.rules.map(({recorded,version,...x})=>x),null,2))+'</textarea></label><p class="muted">A zone polygon uses normalized [x, y] points. Draw it on an inspected frame, or enter it here. Coordinates are not metres.</p><button class="primary" type="submit">Save rule version</button></form>':empty("Create a site to define rules."))+'</section></div>';
+}
+function incidents(){return title("Review queue","04 / OPERATOR DECISIONS","Only findings a person deliberately saves appear here. No automatic enforcement or disciplinary scoring.")+'<div class="panel" id="reviews">'+empty("Loading review queue…")+'</div>';}
+async function loadReviews(){const box=$("#reviews");try{const rows=await api("/incidents");if(!box?.isConnected)return;box.innerHTML=rows.length?'<div class="table-scroll"><table class="table"><thead><tr><th>Inspection</th><th>Status</th><th>Review note</th><th>Reviewer</th><th>Updated</th></tr></thead><tbody>'+rows.map(i=>'<tr><td>'+button(i.inspection_id.slice(0,8),'data-run="'+e(i.inspection_id)+'"',"textbutton")+'</td><td>'+status(i.status)+'</td><td>'+e(i.note)+'</td><td>'+e(i.assignee||"Unassigned")+'</td><td>'+e(datetime(i.updated))+'</td></tr>').join("")+'</tbody></table></div>':empty("No saved human reviews.");}catch(err){if(box?.isConnected)box.textContent=err.message;}}
+function inventory(){
+ return title("Inventory reconciliation","05 / VISIBLE RECORDS","Compare confirmed QR scans with your expected inventory, without calling unobserved items missing.")+
+ '<div class="grid2"><section class="panel"><h2>Import expected items</h2>'+(state.sites.length?'<form id="inventoryForm"><label>Site<select name="site_id">'+sitesOptions(state.siteChoice)+'</select></label><label>CSV file<input name="csv" type="file" accept=".csv,text/csv" required></label><p class="muted">Columns: identifier, location, expected. Up to 1,000 rows. Repeated imports update matching identifiers.</p><button class="primary" type="submit">Import CSV</button></form>':empty("Create a site first."))+'</section>'+
+ '<section class="panel"><h2>Compare an inspection</h2><label>Inspection<select id="invRun"><option value="">Choose an inspection</option>'+state.runs.filter(x=>x.state==="complete").map(x=>'<option value="'+e(x.id)+'">'+e(x.filename)+(x.demo?" [demo]":"")+'</option>').join("")+'</select></label><div id="invResult">'+empty("Choose a completed inspection.")+'</div></section></div>';
+}
+function evaluation(){return title("Research evaluation","06 / COMPARATIVE MEASUREMENT","Compare first-pass localization to two-pass matches using your own exhaustively labeled frames.")+
+ '<div class="panel autoform"><form id="evalForm"><label>Completed inspection<select name="id" required><option value="">Select completed run</option>'+state.runs.filter(x=>x.state==="complete").map(x=>'<option value="'+e(x.id)+'">'+e(x.filename)+(x.demo?" [synthetic]":"")+'</option>').join("")+'</select></label><label>Ground truth JSON<textarea required name="truth" rows="9" placeholder="Paste your annotated frames JSON" ></textarea></label><p class="muted">Boxes are [left, top, right, bottom], normalized. Only supplied frames are evaluated. Manual labels must include every instance for the evaluated classes. Use an empty objects list only for a frame you actually labeled as empty.</p><button type="submit" class="primary">Compute and export metrics</button></form><div id="evalResult" class="padtop"></div></div>';}
+function models(){return title("System & capabilities","07 / RUNTIME STATUS","The local runtime works offline after dependencies install. Supported visual classes depend on the models you configure.")+
+ '<div class="panel" id="modelBody">'+empty("Loading runtime status…")+'</div>'+
+ '<div class="panel"><h2>Unavailable in this prototype</h2><p class="muted">RTSP ingestion, cross-camera tracking, unattended alerts, hosted multi-user tenancy, and semantic VLM report auditing are not enabled. Camera preview only uses this browser’s webcam with your permission, and does not capture automatically.</p><a href="/docs" target="_blank" rel="noopener">Open API documentation</a></div>';}
+async function loadModels(){const el=$("#modelBody");try{const m=await api("/health");if(!el?.isConnected)return;el.innerHTML='<div class="subhead"><h2>Detector registry</h2>'+status(m.local_vision)+'</div>'+
+ Object.entries({...m.capabilities.bundled,...m.capabilities.optional}).map(([k,v])=>'<div class="finding"><b>'+e(k.replaceAll("_"," "))+'</b><p>'+e(typeof v==="boolean"?(v?"Configured; validated during run":"Not configured"):v)+'</p></div>').join("")+
+ '<p class="muted">Not inferred: '+e(m.capabilities.unsupported.join("; "))+'</p>';}catch(err){if(el?.isConnected)el.textContent=err.message;}}
+async function openRun(id){stopTracking();state.inspection=await api("/inspections/"+id);state.selected=null;state.frame=null;state.draw=false;state.zonePoints=[];go("workspace");}
+function track(id){
+ stopTracking();
+ let fallback=async()=>{if(state.page!=="workspace"||state.inspection?.id!==id)return;
+  try{const data=await api("/inspections/"+id);state.inspection=data;render();if(!["complete","failed"].includes(data.state))retimer=setTimeout(fallback,850);else await refresh();}catch(err){notice(err.message);}
+ };
+ const protocol=location.protocol==="https:"?"wss:":"ws:";
+ socket=new WebSocket(protocol+"//"+location.host+"/api/ws/"+id);
+ socket.onmessage=ev=>{ if(state.page!=="workspace"||state.inspection?.id!==id)return; const d=JSON.parse(ev.data); if(["complete","failed"].includes(d.state)){fallback();}else{state.inspection={...state.inspection,...d};render();}};
+ socket.onclose=()=>{if(state.inspection?.id===id&&!["complete","failed"].includes(state.inspection.state))retimer=setTimeout(fallback,350);};
+ socket.onerror=()=>{if(state.inspection?.id===id)retimer=setTimeout(fallback,500);};
+}
+function parseCSV(raw){
+ const rows=[];let row=[],value="",quoted=false;
+ for(let i=0;i<raw.length;i++){const c=raw[i];if(c==='"'){if(quoted&&raw[i+1]==='"'){value+='"';i++;}else{quoted=!quoted;}}
+ else if(c===","&&!quoted){row.push(value);value="";}
+ else if((c==="\n"||c==="\r")&&!quoted){if(c==="\r"&&raw[i+1]==="\n")i++;row.push(value);rows.push(row);row=[];value="";}
+ else value+=c;}
+ if(quoted)throw Error("Unclosed CSV quote.");
+ row.push(value);if(row.some(x=>x.trim()))rows.push(row);
+ const hdr=(rows.shift()||[]).map(x=>x.trim().toLowerCase().replace(/^\uFEFF/,""));
+ const [a,b,c]=["identifier","location","expected"].map(x=>hdr.indexOf(x)); if(Math.min(a,b,c)<0)throw Error("CSV needs identifier, location, expected headers.");
+ return rows.filter(r=>r.some(v=>v.trim())).map(r=>{if(!/^\d+$/.test((r[c]||"").trim()))throw Error("Expected quantities must be whole numbers.");return {identifier:r[a],location:r[b],expected:Number(r[c])};});
+}
+document.addEventListener("click",async ev=>{
+ const x=ev.target.closest("button");const cmd=x?.dataset.cmd;
+ try{
+  if(x?.dataset.page){go(x.dataset.page);return;}
+  if(x?.dataset.run){await openRun(x.dataset.run);return;}
+  if(x?.dataset.finding){state.selected=x.dataset.finding;state.frame=null;render();$(".finding[aria-selected=true]")?.scrollIntoView({block:"nearest"});return;}
+  if(ev.target.closest("#evidenceBoard")&&state.draw){const b=$("#evidenceBoard").getBoundingClientRect();state.zonePoints.push([(ev.clientX-b.left)/b.width,(ev.clientY-b.top)/b.height].map(v=>Math.round(Math.max(0,Math.min(1,v))*10000)/10000));render();return;}
+  if(ev.target.closest("#history summary")&&!$("#history").open){const box=$("#history .audit");const d=await api("/inspections/"+state.inspection.id+"/history");if(box.isConnected)box.innerHTML=d.map(a=>'<p>'+e(a.action.replaceAll("_"," ")+" · "+datetime(a.stamp)+(a.detail.note?" · "+a.detail.note:""))+'</p>').join("");}
+  if(!cmd)return;
+  if(cmd==="new"){state.inspection=null;go("workspace");}
+  if(cmd==="toggleDemo"){state.demo=!state.demo;await refresh();render();}
+  if(cmd==="demo"){x.disabled=true;const r=await api("/demo",{method:"POST"});state.demo=true;await openRun(r.id);}
+  if(cmd==="camera"){
+    if(!navigator.mediaDevices?.getUserMedia)throw Error("Webcam access requires HTTPS or localhost.");
+    const v=$("#cam"); stream=await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+    if(!v?.isConnected){stopCamera();return;}
+    v.srcObject=stream;v.hidden=false;await v.play(); $('[data-cmd="capture"]').disabled=false;$('[data-cmd="stopCamera"]').disabled=false;
+  }
+  if(cmd==="capture"){
+    const v=$("#cam");if(!v?.videoWidth)throw Error("No live webcam image is available.");
+    const c=document.createElement("canvas");c.width=v.videoWidth;c.height=v.videoHeight;c.getContext("2d").drawImage(v,0,0);
+    shot=await new Promise(resolve=>c.toBlob(resolve,"image/png"));
+    $("#shotState").textContent="Snapshot ready. Select Inspect to upload it.";$("#upForm input[name=source]").value="Local webcam snapshot";
+  }
+  if(cmd==="stopCamera"){const copy=shot;stopCamera();shot=copy;const v=$("#cam");v.srcObject=null;v.hidden=true;$('[data-cmd="capture"]').disabled=true;x.disabled=true;}
+  if(cmd==="drawZone"){state.draw=!state.draw;state.zonePoints=[];render();}
+  if(cmd==="saveZone"){const r=state.inspection;const site=bysite(r.site)|| (await api("/sites")).find(s=>s.id===r.site);
+    if(!site||state.zonePoints.length<3)throw Error("A saved site and three corners are required.");
+    await api("/sites/"+site.id+"/rules",{method:"PUT",body:[...site.rules,{name:"Restricted zone · "+r.zone,kind:"restricted_zone",severity:"high",polygon:state.zonePoints,source_view:r.source,reference:"Manually traced in "+r.source+". Apply only to the same camera view."}]});
+    state.draw=false;state.zonePoints=[];await refresh();render();notice("Zone saved for future inspections.");
+  }
+ }catch(err){notice(err.message);}finally{if(x?.isConnected&&cmd==="demo")x.disabled=false;}
+});
+document.addEventListener("change",async ev=>{
+ const a=ev.target;
+ if(a.name==="type"&&a.closest("#upForm")){$("#countFields").hidden=a.value!=="count";$("#noteField").hidden=a.value!=="manual";}
+ if(a.id==="siteChoice"){state.siteChoice=a.value;render();}
+ if(a.id==="frameSelect"){state.frame=a.value;state.zonePoints=[];render();}
+ if(a.id==="invRun"){const o=$("#invResult");if(!a.value){o.innerHTML=empty("Choose a completed inspection.");return;}
+  try{const d=await api("/inspections/"+a.value+"/inventory");o.innerHTML=d.length?'<div class="table-scroll"><table class="table"><thead><tr><th>QR</th><th>Expected</th><th>Best visible count</th><th>Status</th></tr></thead><tbody>'+d.map(r=>'<tr><td>'+e(r.identifier)+'</td><td>'+e(r.expected??"—")+'</td><td>'+e(r.observed_best_frame)+'</td><td>'+status(r.classification)+'</td></tr>').join("")+'</tbody></table></div>':empty("No inventory or verified QR observations.");}catch(err){notice(err.message);}}
+});
+document.addEventListener("submit",async ev=>{
+ const form=ev.target;if(!["upForm","siteForm","ruleForm","reviewForm","inventoryForm","evalForm"].includes(form.id))return;
+ ev.preventDefault();const data=new FormData(form);const b=$('button[type="submit"]',form);b.disabled=true;
+ try{
+  if(form.id==="siteForm"){let s=await api("/sites",{method:"POST",body:Object.fromEntries(data)});await refresh();state.siteChoice=s.id;render();notice("Site created.");}
+  if(form.id==="ruleForm"){await api("/sites/"+state.siteChoice+"/rules",{method:"PUT",body:JSON.parse(data.get("rules"))});await refresh();render();notice("Rule version saved.");}
+  if(form.id==="upForm"){
+    if(shot)data.set("file",shot,"webcam.png");
+    if(!data.get("file")?.size)throw Error("Choose a file or capture a webcam snapshot.");
+    const type=data.get("type");data.delete("type");
+    if(type!=="count"){data.delete("count");data.delete("count_label");}else if(!data.get("count_label")||data.get("count")==="")throw Error("Enter a class and a count.");
+    if(type!=="manual")data.delete("note");
+    const r=await api("/inspections",{method:"POST",body:data});state.demo=false;await openRun(r.id);
+  }
+  if(form.id==="reviewForm"){await api("/inspections/"+state.inspection.id+"/review/"+form.dataset.id,{method:"PUT",body:Object.fromEntries(data)});notice("Review saved.");form.reset();}
+  if(form.id==="inventoryForm"){
+    const file=data.get("csv");if(!file?.size||file.size>500000)throw Error("Pick a CSV under 500 KB.");
+    const rows=parseCSV(await file.text());const r=await api("/sites/"+data.get("site_id")+"/inventory",{method:"POST",body:rows});notice(r.rows+" inventory records saved.");
+  }
+  if(form.id==="evalForm"){
+    const payload=JSON.parse(data.get("truth"));const out=await api("/inspections/"+data.get("id")+"/evaluate",{method:"POST",body:payload});
+    $("#evalResult").innerHTML='<div class="callout">Computed on '+e(out.frame_count)+' supplied ground-truth frames. Blank metrics mean undefined, not zero.</div>'+
+      '<div class="table-scroll"><table class="table"><thead><tr><th>Baseline</th><th>Precision</th><th>Recall</th><th>F1</th><th>Mean matched IoU</th></tr></thead><tbody>'+
+      Object.entries(out.variants).map(([k,v])=>'<tr><td>'+e(k.replaceAll("_"," "))+'</td>'+["precision","recall","f1","mean_iou"].map(m=>'<td>'+e(v[m]??"—")+'</td>').join("")+'</tr>').join("")+'</tbody></table></div><a class="button padtop" id="evalDownload" download="siteguards-evaluation.json">Download metrics JSON</a>';
+    $("#evalDownload").href=URL.createObjectURL(new Blob([JSON.stringify(out,null,2)],{type:"application/json"}));
+  }
+ }catch(err){notice(err.message);}finally{if(b.isConnected)b.disabled=false;}
+});
+init();

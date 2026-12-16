@@ -1,0 +1,10 @@
+# Verified direct dependencies. CPython 3.12 is recommended.
+fastapi==0.141.1
+uvicorn==0.52.1
+pydantic==2.13.4
+Pillow==13.0.0
+python-multipart==0.0.32
+numpy==2.3.5
+opencv-python-headless==4.13.0.92
+reportlab==4.4.10
+websockets==16.0

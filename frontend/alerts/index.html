@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en" data-release="guardsite-alerts-v1">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><meta name="theme-color" content="#191815">
+<meta name="description" content="GuardSite Alert Lab replays synthetic warehouse safety observations through deterministic timers, escalation and acknowledgement.">
+<title>GuardSite / Alert Lab</title>
+<link rel="icon" href="../guardsite.svg" type="image/svg+xml"><link rel="stylesheet" href="./foundation.css"><link rel="stylesheet" href="./alerts.css">
+<script type="module" src="./app.mjs"></script>
+</head>
+<body>
+<a href="#main" class="skip">Skip to content</a>
+<header class="mast"><div class="wrap nav"><a href="/" class="wordmark"><img src="../guardsite.svg" width="39" height="39" alt=""><span>GuardSite<small>ALERT LAB / PREVIEW</small></span></a><a class="quiet-link return" href="/">Back to project</a></div></header>
+<main id="main" class="wrap alert-lab">
+  <section class="lab-intro" aria-labelledby="title"><div><p class="eyebrow"><i></i> SAFETY WORKFLOW / SYNTHETIC INPUT ONLY</p><h1 id="title">The <em>Alert</em> Lab.</h1><p>Rehearse a safety incident from first observation to supervisor acknowledgement. Every event is simulated; no camera, microphone, live signal, or real notification is connected.</p></div><div class="intro-legend"><span class="meta">OBSERVE → ROUTE → REVIEW</span><span class="badge">● Replay only</span></div></section>
+  <section class="replay-panel" aria-labelledby="replay-title">
+    <div class="replay-top">
+      <div class="picker"><label class="meta" for="scenario" id="replay-title">01 / SELECT A REPLAY</label><select id="scenario"></select><p id="case-description"></p></div>
+      <div class="clockboard"><p class="meta">SIMULATION CLOCK</p><output id="time">00:00</output><p id="remaining" class="meta"></p></div>
+    </div>
+    <div class="timeline" aria-hidden="true"><span id="progress"></span></div>
+    <div class="replay-actions" aria-label="Replay controls">
+      <button class="button main-button" id="play" type="button">Play replay</button>
+      <button class="button light-button" id="minute" type="button">Advance 1 minute</button>
+      <button class="button light-button" id="end" type="button">Jump to end</button>
+      <button class="quiet-button" id="reset" type="button">Reset</button>
+      <span class="meta speed">PLAYBACK: 1 SIMULATED MINUTE PER SECOND</span>
+    </div>
+    <noscript><p>JavaScript is required to play synthetic events. No connection to live systems is attempted.</p></noscript>
+  </section>
+  <div class="status-board" aria-label="Replay totals"><div><span class="meta">ACTIVE ALERTS</span><strong id="count-alerts">0</strong></div><div><span class="meta">ACKNOWLEDGED OPEN ALERTS</span><strong id="count-acks">0</strong></div><div><span class="meta">SOURCES OFFLINE</span><strong id="count-offline">0</strong></div></div>
+  <div class="alert-grid">
+    <section class="panel map-panel" aria-labelledby="map-heading">
+      <header><div><p class="eyebrow">02 / FIXTURE MAP</p><h2 id="map-heading">Site coverage</h2></div><span class="meta">FICTIONAL ZONES</span></header>
+      <div class="floorplan" aria-label="Select a zone to filter routed alerts" id="floorplan"></div>
+      <p class="map-caption">Clear means clear in the fixture only. Offline means visibility is unknown, not that an area is safe.</p>
+      <section class="safety-note"><strong>Freezer stations are camera-free in this design.</strong><p>Make the mechanical inside release and hardwired call switch primary. The optional edge help signal appears here only as an opted-in event, with no audio capture or storage. The software does not operate the release.</p></section>
+    </section>
+    <section class="panel queue-panel" aria-labelledby="queue-heading">
+      <header><div><p class="eyebrow">03 / SUPERVISOR VIEW</p><h2 id="queue-heading">Routed alerts</h2></div><button type="button" id="clear-filter" class="quiet-button" hidden>Show all zones</button></header>
+      <p id="queue-zone" class="queue-zone"></p>
+      <div id="queue"></div>
+      <p class="map-caption">Receive and acknowledge are simulated. Acknowledgement does not resolve the condition or dispatch responders.</p>
+    </section>
+  </div>
+  <section class="panel log-panel" aria-labelledby="log-heading"><header><div><p class="eyebrow">04 / EVENT JOURNAL</p><h2 id="log-heading">Decision trail</h2></div><span class="meta">MOST RECENT FIRST</span></header><ol id="journal"></ol></section>
+  <section class="policy-card" aria-labelledby="policy-heading"><p class="eyebrow">BOUNDARIES</p><h2 id="policy-heading">A drill, not a deployment.</h2><dl><div><dt>Blockage</dt><dd>Warn after 3 minutes; escalate after 10 continuous minutes with visibility intact. Verified clear evidence stops the timer.</dd></div><div><dt>Person down</dt><dd>Replay of a candidate, not a fall prediction or medical diagnosis. The expected response is an urgent in-person check.</dd></div><div><dt>Source outage</dt><dd>After 60 simulated seconds without a heartbeat, route a maintenance alert and stop affected evidence clocks. A heartbeat restores coverage status only.</dd></div></dl></section>
+  <div id="announce" class="visually-hidden" aria-live="polite"></div>
+</main>
+<footer class="footer"><div class="wrap foot"><span>GuardSite / Alert Lab</span><span>No live notifications, sensors, or monitoring.</span></div></footer>
+</body></html>

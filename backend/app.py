@@ -1,0 +1,568 @@
+from __future__ import annotations
+
+import asyncio, csv, hashlib, hmac, io, json, logging, os, re, secrets, sqlite3, time, uuid, warnings
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+from fastapi import FastAPI, Request, HTTPException, Response, UploadFile, File, Form, WebSocket
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+from PIL import Image, UnidentifiedImageError
+from backend import vision, pipeline
+
+ROOT=Path(__file__).resolve().parents[1]
+DATA=Path(os.getenv("SITEGUARDS_DATA",str(ROOT/"data"))).resolve()
+MAX=40*1024*1024
+SESSION="sg_session"
+SECURE=os.getenv("SITEGUARDS_SECURE_COOKIES")=="1"
+USER_RE=re.compile(r"^[a-z0-9_.@-]{3,80}$")
+MODES={"construction","warehouse","industrial"}
+log=logging.getLogger("siteguards")
+pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix="inspect")
+rate={}
+Image.MAX_IMAGE_PIXELS=16_000_000
+
+def stamp(): return datetime.now(timezone.utc).isoformat(timespec="seconds")
+def uid(): return uuid.uuid4().hex
+def dump(value): return json.dumps(value,ensure_ascii=True,allow_nan=False)
+def token_hash(s):return hashlib.sha256(s.encode()).hexdigest()
+
+@contextmanager
+def db():
+    conn=sqlite3.connect(DATA/"workspace.sqlite3",timeout=15)
+    conn.row_factory=sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    try:
+        with conn: yield conn
+    finally: conn.close()
+
+def audit(conn,org,action,subject,payload=None):
+    conn.execute("INSERT INTO audit(org,stamp,action,subject,payload) VALUES(?,?,?,?,?)",
+                 (org,stamp(),action,subject,dump(payload) if payload is not None else None))
+
+@asynccontextmanager
+async def lifespan(app):
+    (DATA/"media").mkdir(parents=True,exist_ok=True)
+    with db() as c:
+        c.executescript((ROOT/"backend/schema.sql").read_text())
+        c.execute("DELETE FROM session WHERE expires<=?", (int(time.time()),))
+        c.execute("UPDATE inspection SET state='failed', error='Worker was interrupted. Re-upload to retry.' WHERE state IN ('queued','running')")
+    yield
+
+app=FastAPI(title="SiteGuards AI",version="0.1.0",lifespan=lifespan)
+app.mount("/static",StaticFiles(directory=ROOT/"frontend"),name="static")
+
+@app.middleware("http")
+async def guards(request, call_next):
+    if request.method in ("POST","PUT","PATCH","DELETE"):
+        origin=request.headers.get("origin")
+        if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
+            return Response('{"detail":"Cross-origin write denied."}',status_code=403,media_type="application/json")
+    length=request.headers.get("content-length","")
+    if length.isdigit() and int(length)>MAX+1024*1024:
+        return Response('{"detail":"Request too large."}',status_code=413,media_type="application/json")
+    r=await call_next(request)
+    if not request.url.path.startswith(("/api/docs","/docs","/redoc")):
+        r.headers["Content-Security-Policy"]="default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
+    r.headers["X-Content-Type-Options"]="nosniff"
+    r.headers["Referrer-Policy"]="no-referrer"
+    if request.url.path.startswith("/api"): r.headers["Cache-Control"]="no-store"
+    return r
+
+@app.get("/",include_in_schema=False)
+def home(): return FileResponse(ROOT/"frontend/index.html")
+
+def throttle(req,scope,limit=12,seconds=300):
+    now=time.monotonic()
+    key=(scope,req.client.host if req.client else "local")
+    hits=[v for v in rate.get(key,[]) if now-v<seconds]
+    if len(hits)>=limit: raise HTTPException(429,"Too many attempts; try later.")
+    if len(rate)>2000:
+        rate.clear()
+    rate[key]=hits+[now]
+
+def get_account(raw):
+    if not raw or len(raw)>200:return None
+    with db() as c:
+        return c.execute("SELECT a.* FROM account a JOIN session s ON a.id=s.user_id WHERE s.token=? AND s.expires>?",
+                         (token_hash(raw),int(time.time()))).fetchone()
+
+def account(request:Request):
+    a=get_account(request.cookies.get(SESSION))
+    if not a: raise HTTPException(401,"Sign in to access this workspace.")
+    return a
+
+def password_hash(p,salt=None):
+    salt=salt or secrets.token_hex(16)
+    key=hashlib.scrypt(p.encode(),salt=bytes.fromhex(salt),n=2**14,r=8,p=1,dklen=32,maxmem=64*1024**2)
+    return salt+":"+key.hex()
+
+def issue(c,res,user):
+    raw=secrets.token_urlsafe(32); expire=24*3600
+    c.execute("INSERT INTO session VALUES(?,?,?)",(token_hash(raw),user,int(time.time())+expire))
+    res.set_cookie(SESSION,raw,httponly=True,samesite="strict",secure=SECURE,max_age=expire,path="/")
+
+class Login(BaseModel):
+    username:str=Field(min_length=3,max_length=80)
+    password:str=Field(min_length=10,max_length=128)
+
+@app.post("/api/auth/register", status_code=201)
+def register(body:Login,request:Request,response:Response):
+    throttle(request,"register",6)
+    name=body.username.strip().casefold()
+    if not USER_RE.fullmatch(name): raise HTTPException(422,"Use 3–80 letters, digits, dots, @, hyphens or underscores.")
+    join=os.getenv("SITEGUARDS_SIGNUP_CODE")
+    if join and not hmac.compare_digest(request.headers.get("x-siteguards-invite",""),join):
+        raise HTTPException(403,"This installation requires a valid workspace invite.")
+    person,org=uid(),uid()
+    try:
+        with db() as c:
+            c.execute("INSERT INTO account VALUES(?,?,?,?,?)",(person,name,password_hash(body.password),org,stamp()))
+            audit(c,org,"workspace_created",org)
+            issue(c,response,person)
+    except sqlite3.IntegrityError: raise HTTPException(409,"That username is already registered.")
+    return {"username":name}
+
+@app.post("/api/auth/login")
+def login(body:Login,request:Request,response:Response):
+    throttle(request,"login",15)
+    with db() as c:
+        a=c.execute("SELECT id,username,password FROM account WHERE username=?",(body.username.strip().casefold(),)).fetchone()
+        ph=a["password"] if a else ("0"*32+":"+"0"*64)
+        if not hmac.compare_digest(password_hash(body.password,ph.split(":")[0]),ph) or not a:
+            raise HTTPException(401,"Incorrect username or password.")
+        issue(c,response,a["id"])
+        return {"username":a["username"]}
+
+@app.post("/api/auth/logout")
+def logout(request:Request,response:Response):
+    raw=request.cookies.get(SESSION)
+    if raw:
+        with db() as c: c.execute("DELETE FROM session WHERE token=?",(token_hash(raw),))
+    response.delete_cookie(SESSION,path="/",secure=SECURE,httponly=True,samesite="strict")
+    return {"ok":True}
+
+@app.get("/api/auth/me")
+def me(request:Request):return {"username":account(request)["username"]}
+
+@app.get("/api/health")
+def health():
+    try:
+        vision.cv(); availability="available"
+    except vision.VisionUnavailable: availability="unavailable"
+    return {"ok":True,"local_vision":availability,"capabilities":vision.capabilities()}
+
+class Rule(BaseModel):
+    name:str=Field(min_length=1,max_length=100)
+    kind:str
+    severity:str="high"
+    polygon:list[tuple[float,float]]=Field(default_factory=list,max_length=30)
+    enabled:bool=True
+    reference:str=Field(default="Internal inspection rule; visual triage only.",max_length=300)
+    source_view:str=Field(default="",max_length=80)
+
+    @field_validator("kind")
+    @classmethod
+    def kind_valid(cls,v):
+        if v not in {"helmet","restricted_zone"}: raise ValueError("Supported rule kinds: helmet, restricted_zone")
+        return v
+
+    @field_validator("severity")
+    @classmethod
+    def severity_valid(cls,v):
+        if v not in ("low","medium","high","critical"): raise ValueError("Unsupported severity.")
+        return v
+
+    @field_validator("polygon")
+    @classmethod
+    def points_valid(cls,v):
+        if any(not(0<=x<=1 and 0<=y<=1) for x,y in v): raise ValueError("Points must be normalized.")
+        return v
+
+class Site(BaseModel):
+    name:str=Field(min_length=1,max_length=100)
+    mode:str
+    rules:list[Rule]=Field(default_factory=list,max_length=30)
+
+    @field_validator("mode")
+    @classmethod
+    def mode_valid(cls,v):
+        if v not in MODES:raise ValueError("Unknown inspection mode.")
+        return v
+
+def rulecheck(rules):
+    for rule in rules:
+        if rule.kind=="restricted_zone" and len(set(rule.polygon))<3:
+            raise HTTPException(422,"A restricted zone needs at least three distinct points.")
+
+def row_site(r):
+    return {"id":r["id"],"name":r["name"],"mode":r["mode"],"rules":json.loads(r["rules"]),"created":r["created"]}
+
+def site_get(c,org,id):
+    row=c.execute("SELECT * FROM site WHERE id=? AND org=?",(id,org)).fetchone()
+    if not row:raise HTTPException(404,"Site not found.")
+    return row_site(row)
+
+@app.get("/api/sites")
+def listsites(request:Request):
+    with db() as c:return [row_site(r) for r in c.execute("SELECT * FROM site WHERE org=? AND name NOT LIKE 'Synthetic fixture:%' ORDER BY created",(account(request)["org"],))]
+
+@app.post("/api/sites",status_code=201)
+def newsite(body:Site,request:Request):
+    org=account(request)["org"]; rulecheck(body.rules)
+    name=body.name.strip()
+    if not name:raise HTTPException(422,"Provide a site name.")
+    ident=uid()
+    defaults=[Rule(name="Visible helmet verification",kind="helmet").model_dump()] if body.mode=="construction" else []
+    rules=[r.model_dump() for r in body.rules] or defaults
+    for rule in rules:rule.update(version=1,recorded=stamp())
+    with db() as c:
+        c.execute("INSERT INTO site VALUES(?,?,?,?,?,?)",(ident,org,name,body.mode,dump(rules),stamp()))
+        audit(c,org,"site_created",ident,{"mode":body.mode,"rules":rules})
+        return site_get(c,org,ident)
+
+@app.put("/api/sites/{ident}/rules")
+def rules_update(ident:str,rules:list[Rule],request:Request):
+    if len(rules)>30:raise HTTPException(422,"Limit of 30 rules per site.")
+    org=account(request)["org"];rulecheck(rules)
+    with db() as c:
+        prev=site_get(c,org,ident)
+        version=1+max([p.get("version",1) for p in prev["rules"]],default=0)
+        data=[{**r.model_dump(),"version":version,"recorded":stamp()} for r in rules]
+        c.execute("UPDATE site SET rules=? WHERE org=? AND id=?",(dump(data),org,ident))
+        audit(c,org,"rules_saved",ident,{"previous":prev["rules"],"current":data})
+        return site_get(c,org,ident)
+
+def folder(ident): return DATA/"media"/ident
+
+def media_type(p):
+    with p.open("rb") as f: header=f.read(29)
+    if header.startswith(b"\xff\xd8\xff") or header.startswith(b"\x89PNG\r\n\x1a\n"):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error",Image.DecompressionBombWarning)
+                with Image.open(p) as im:
+                    if im.format not in ("JPEG","PNG") or getattr(im,"is_animated",False): raise ValueError()
+                    im.verify()
+                    return "image/jpeg" if im.format=="JPEG" else "image/png"
+        except (Image.DecompressionBombWarning,Image.DecompressionBombError,UnidentifiedImageError,OSError,SyntaxError,ValueError):
+            raise HTTPException(415,"Invalid or oversized image.")
+    if len(header)>12 and header[4:8]==b"ftyp":
+        if p.stat().st_size<200:raise HTTPException(415,"Truncated MP4.")
+        return "video/mp4"
+    raise HTTPException(415,"Upload a valid JPEG, PNG, or MP4.")
+
+def update_job(ident,**data):
+    if not set(data)<=set(("frames","state","error","idx","message","report")):raise ValueError("Invalid state update.")
+    q=",".join(f"{key}=?" for key in data)
+    with db() as c: c.execute("UPDATE inspection SET "+q+" WHERE id=?",(*data.values(),ident))
+
+def job(ident,p,mime,profile,claim):
+    records=[]
+    try:
+        update_job(ident,state="running",message="Decoding source",idx=-1)
+        frames=[]
+        c=vision.cv()
+        for idx,offset,image in vision.frames(p,mime):
+            k=uid(); height,width=image.shape[:2]
+            if max(width,height)>1800:
+                ratio=1800/max(width,height)
+                image=c.resize(image,(round(width*ratio),round(height*ratio)),interpolation=c.INTER_AREA)
+            ok,png=c.imencode(".png",image,[c.IMWRITE_PNG_COMPRESSION,3])
+            if not ok: raise ValueError("Could not preserve decoded evidence frame.")
+            (folder(ident)/(k+".png")).write_bytes(png.tobytes())
+            rec={"id":k,"number":idx,"timestamp":offset,"width":image.shape[1],"height":image.shape[0],"source_width":width,"source_height":height,
+                 "sha256":hashlib.sha256(png).hexdigest(),"url":f"/api/inspections/{ident}/frames/{k}"}
+            records.append(rec); frames.append((rec,image))
+        update_job(ident,frames=dump(records))
+        raw=pipeline.run(frames,profile,claim,vision.observe,lambda i,n:update_job(ident,idx=i,message=n))
+        update_job(ident,report=dump(raw),state="complete",idx=6,message="Inspection complete")
+    except Exception as e:
+        log.exception("Inspection %s failed",ident)
+        update_job(ident,frames=dump(records),state="failed",error=str(e) if isinstance(e,(vision.VisionUnavailable,ValueError)) else "Inspection failed. See server logs.",message="Unable to complete inspection.")
+
+def create_inspection(org,profile,ident,p,filename,mime,sha,source,zone,demo,claim):
+    with db() as c:
+        dup=c.execute("SELECT id FROM inspection WHERE org=? AND demo=? AND sha=? ORDER BY created LIMIT 1",(org,int(demo),sha)).fetchone()
+        snapshot={**profile,"source":source,"zone":zone}
+        c.execute("""INSERT INTO inspection(id,org,site,profile,zone,source,created,filename,mime,sha,demo,duplicate_of,state,claim)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                  (ident,org,profile["id"],dump(snapshot),zone,source,stamp(),filename,mime,sha,int(demo),dup["id"] if dup else None,
+                   "queued",dump(claim) if claim else None))
+        audit(c,org,"inspection_queued",ident,{"demo":demo,"sha256":sha})
+    pool.submit(job,ident,p,mime,snapshot,claim)
+    return {"id":ident,"state":"queued","duplicate_of":dup["id"] if dup else None}
+
+@app.post("/api/inspections",status_code=202)
+async def inspect(request:Request,site_id:str=Form(...),file:UploadFile=File(...),
+                  source:str=Form("Upload",max_length=80),zone:str=Form("Unspecified",max_length=80),
+                  note:str=Form("",max_length=2000),count_label:str=Form("",max_length=40),count:int|None=Form(None,ge=0,le=1000)):
+    org=account(request)["org"]; throttle(request,"inspection:"+org,12,60)
+    with db() as c:
+        profile=site_get(c,org,site_id)
+        if c.execute("SELECT count(*) FROM inspection WHERE org=? AND state IN ('queued','running')",(org,)).fetchone()[0]>=5:
+            raise HTTPException(429,"Wait for an active inspection to finish first.")
+    if bool(count_label)!=(count is not None) or (note.strip() and count is not None):
+        raise HTTPException(422,"Enter one complete count claim or one note, not both.")
+    if count_label and not re.fullmatch(r"[a-z0-9_]+",count_label.casefold()):
+        raise HTTPException(422,"Use a detector class such as person or qr.")
+    claim={"type":"count","label":count_label.casefold(),"count":count} if count is not None else ({"type":"manual","text":note.strip()} if note.strip() else None)
+    ident=uid(); d=folder(ident);d.mkdir(exist_ok=False); tmp=d/"upload.tmp"
+    size=0;digest=hashlib.sha256()
+    try:
+        with tmp.open("xb") as f:
+            while b:=await file.read(256*1024):
+                size+=len(b)
+                if size>MAX: raise HTTPException(413,"Uploads are limited to 40 MiB.")
+                digest.update(b); f.write(b)
+        mime=media_type(tmp)
+        path=d/{"image/jpeg":"original.jpg","image/png":"original.png","video/mp4":"original.mp4"}[mime];tmp.rename(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        if not any(d.iterdir()): d.rmdir()
+        raise
+    finally: await file.close()
+    return create_inspection(org,profile,ident,path,Path((file.filename or "upload").replace(chr(92),"/")).name[:160],mime,digest.hexdigest(),source,zone,False,claim)
+
+@app.post("/api/demo",status_code=202)
+def demo(request:Request,mode:str="warehouse"):
+    org=account(request)["org"]; throttle(request,"demo:"+org,5,60)
+    if mode not in MODES:raise HTTPException(422,"Unknown demo profile.")
+    try: b=vision.fixture()
+    except vision.VisionUnavailable as e:raise HTTPException(503,str(e))
+    ident=uid();d=folder(ident);d.mkdir(exist_ok=False);path=d/"original.png";path.write_bytes(b)
+    with db() as c:
+        key=hashlib.sha256((org+"-demo-"+mode).encode()).hexdigest()[:32]
+        c.execute("INSERT OR IGNORE INTO site VALUES(?,?,?,?,?,?)",(key,org,"Synthetic fixture: "+mode.title(),mode,"[]",stamp()))
+        profile=site_get(c,org,key)
+    return create_inspection(org,profile,ident,path,"synthetic-qr-warehouse.png","image/png",hashlib.sha256(b).hexdigest(),
+                           "Synthetic fixture","Demo zone",True,{"type":"count","label":"qr","count":0})
+
+def ins_get(c,org,id):
+    row=c.execute("SELECT * FROM inspection WHERE id=? AND org=?",(id,org)).fetchone()
+    if not row:raise HTTPException(404,"Inspection not found.")
+    return row
+
+def ins_view(r,full=False):
+    std= {k:r[k] for k in ("id","site","source","zone","created","filename","mime","sha","duplicate_of","state","idx","message","error")}
+    std["demo"]=bool(r["demo"])
+    if full:
+        for col in ("profile","frames","report","claim"):std[col]=json.loads(r[col]) if r[col] else None
+        std["original_url"]=f'/api/inspections/{r["id"]}/original'
+    else:
+        std["totals"]=json.loads(r["report"])["totals"] if r["report"] else {}
+    return std
+
+@app.get("/api/inspections")
+def inspections(request:Request,demo:bool=False):
+    org=account(request)["org"]
+    with db() as c:return [ins_view(x) for x in c.execute("SELECT * FROM inspection WHERE org=? AND demo=? ORDER BY created DESC,rowid DESC LIMIT 100",(org,int(demo)))]
+
+@app.get("/api/inspections/{ident}")
+def inspection(ident:str,request:Request):
+    org=account(request)["org"]
+    with db() as c:return ins_view(ins_get(c,org,ident),True)
+
+@app.get("/api/inspections/{ident}/original")
+def original(ident:str,request:Request):
+    org=account(request)["org"]
+    with db() as c:r=ins_get(c,org,ident)
+    leaf={"image/jpeg":"original.jpg","image/png":"original.png","video/mp4":"original.mp4"}[r["mime"]]
+    return FileResponse(folder(r["id"])/leaf,media_type=r["mime"])
+
+@app.get("/api/inspections/{ident}/frames/{key}")
+def frame(ident:str,key:str,request:Request):
+    org=account(request)["org"]
+    with db() as c:r=ins_get(c,org,ident)
+    if not any(x["id"]==key for x in json.loads(r["frames"])):raise HTTPException(404,"Evidence not found.")
+    return FileResponse(folder(r["id"])/(key+".png"),media_type="image/png")
+
+@app.websocket("/api/ws/{ident}")
+async def ws(socket:WebSocket,ident:str):
+    a=get_account(socket.cookies.get(SESSION))
+    if not a:
+        await socket.close(code=1008); return
+    origin=socket.headers.get("origin")
+    if origin and origin.split("://",1)[-1]!=socket.headers.get("host"):
+        await socket.close(code=1008);return
+    try:
+        with db() as c: ins_get(c,a["org"],ident)
+    except HTTPException:
+        await socket.close(code=1008);return
+    await socket.accept()
+    try:
+        last={}
+        while True:
+            if not get_account(socket.cookies.get(SESSION)):
+                await socket.close(code=1008);return
+            with db() as c: data=ins_view(ins_get(c,a["org"],ident))
+            if data!=last:await socket.send_json(data);last=data
+            if data["state"] in ("complete","failed"):
+                await socket.close();return
+            await asyncio.sleep(.6)
+    except RuntimeError:return
+
+class Review(BaseModel):
+    status:str
+    note:str=Field(min_length=1,max_length=1400)
+    assignee:str=Field(default="",max_length=80)
+
+@app.put("/api/inspections/{ident}/review/{finding}")
+def review(ident:str,finding:str,body:Review,request:Request):
+    org=account(request)["org"]
+    if body.status not in ("open","reviewed","resolved") or not body.note.strip():
+        raise HTTPException(422,"Provide a review note and a valid status.")
+    with db() as c:
+        row=ins_get(c,org,ident)
+        if row["demo"]:raise HTTPException(409,"Demo reviews cannot write to the real incident log.")
+        result=json.loads(row["report"] or "{}")
+        if not any(f["id"]==finding for f in result.get("findings",[])):raise HTTPException(404,"Finding not found.")
+        c.execute("""INSERT INTO incident VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(inspection_id,finding) DO UPDATE SET
+                  status=excluded.status,note=excluded.note,assignee=excluded.assignee,updated=excluded.updated""",
+                  (uid(),org,ident,finding,body.status,body.note.strip(),body.assignee.strip(),stamp()))
+        audit(c,org,"finding_reviewed",ident,{"finding":finding,**body.model_dump()})
+        return {"ok":True}
+
+@app.get("/api/incidents")
+def incidents(request:Request):
+    org=account(request)["org"]
+    with db() as c:
+        data=[dict(x) for x in c.execute("SELECT id,inspection_id,finding,status,note,assignee,updated FROM incident WHERE org=? ORDER BY updated DESC LIMIT 100",(org,))]
+    return data
+
+@app.get("/api/inspections/{ident}/history")
+def history(ident:str,request:Request):
+    org=account(request)["org"]
+    with db() as c:
+        ins_get(c,org,ident)
+        return [{"stamp":r["stamp"],"action":r["action"],"detail":json.loads(r["payload"] or "{}")}
+                for r in c.execute("SELECT * FROM audit WHERE org=? AND subject=? ORDER BY id",(org,ident))]
+
+class InventoryRow(BaseModel):
+    identifier:str=Field(min_length=1,max_length=256)
+    location:str=Field(default="",max_length=80)
+    expected:int=Field(ge=0,le=1000000)
+
+@app.post("/api/sites/{site_id}/inventory")
+def ingest_inventory(site_id:str,data:list[InventoryRow],request:Request):
+    if not 1<=len(data)<=1000:raise HTTPException(422,"Provide 1 to 1,000 rows.")
+    org=account(request)["org"]
+    rows=[(org,site_id,x.identifier.strip(),x.location.strip(),x.expected) for x in data]
+    if any(not x[2] for x in rows) or len({x[2] for x in rows})!=len(rows):
+        raise HTTPException(422,"Identifiers must be nonempty and unique.")
+    with db() as c:
+        site_get(c,org,site_id)
+        c.executemany("INSERT INTO inventory VALUES(?,?,?,?,?) ON CONFLICT(org,site,identifier) DO UPDATE SET location=excluded.location,expected=excluded.expected",rows)
+        audit(c,org,"inventory_upsert",site_id,{"count":len(rows)})
+    return {"rows":len(rows)}
+
+@app.get("/api/inspections/{ident}/inventory")
+def inventory_recon(ident:str,request:Request):
+    org=account(request)["org"]
+    with db() as c:
+        row=ins_get(c,org,ident)
+        if not row["report"]:raise HTTPException(409,"Complete the inspection first.")
+        result={}
+        for f in json.loads(row["report"])["findings"]:
+            if f["status"]!="supported" or f["label"]!="qr":continue
+            ev=f["evidence"][0]; identifier=ev["identifier"]
+            data=result.setdefault(identifier,{"counts":{},"examples":[]})
+            data["counts"][ev["frame_id"]]=1+data["counts"].get(ev["frame_id"],0)
+            data["examples"].append(ev["frame_id"])
+        expected={x["identifier"]:dict(x) for x in c.execute("SELECT identifier,location,expected FROM inventory WHERE org=? AND site=?",(org,row["site"]))}
+        return [{"identifier":k,"expected":expected.get(k,{}).get("expected"),"expected_location":expected.get(k,{}).get("location"),
+                 "observed_best_frame":max(result.get(k,{}).get("counts",{}).values(),default=0),
+                 "evidence_frames":sorted(set(result.get(k,{}).get("examples",[]))),
+                 "classification":"unexpected_visible" if k not in expected else ("unobserved_not_missing" if k not in result else (
+                     "location_review" if expected[k]["location"] and expected[k]["location"].casefold()!=row["zone"].casefold() else
+                     "observed_count_differs" if expected[k]["expected"]!=max(result[k]["counts"].values()) else "visible_count_matches"))}
+                for k in sorted(expected.keys()|result.keys())]
+
+def csvsafe(v):
+    v=str(v or "")
+    return "'"+v if v.lstrip().startswith(("=","+","-","@")) or v.startswith(("\t","\r","\n")) else v
+
+@app.get("/api/inspections/{ident}/export.{fmt}")
+def export(ident:str,fmt:str,request:Request):
+    org=account(request)["org"]
+    with db() as c:d=ins_view(ins_get(c,org,ident),True)
+    if not d["report"]:raise HTTPException(409,"No completed report to export.")
+    fmt=fmt.casefold(); buf=io.BytesIO()
+    header={"Content-Disposition":f'attachment; filename="siteguards-{d["id"][:10]}.{fmt}"'} if fmt in ("json","csv","pdf") else {}
+    if fmt=="json":return Response(dump(d),media_type="application/json",headers=header)
+    if fmt=="csv":
+        s=io.StringIO();w=csv.writer(s);w.writerow(["id","label","status","severity","initial","final","frame_ids"])
+        for f in d["report"]["findings"]:
+            w.writerow([csvsafe(f[k]) for k in ("id","label","status","severity","initial","final")]+[csvsafe(" ".join(e["frame_id"] for e in f["evidence"]))])
+        return Response(s.getvalue(),media_type="text/csv",headers=header)
+    if fmt=="pdf":
+        from reportlab.platypus import SimpleDocTemplate,Paragraph,Spacer
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.lib.pagesizes import A4
+        style=getSampleStyleSheet()
+        data=[Paragraph("SiteGuards AI / Inspection Evidence",style["Title"]),
+              Paragraph(escape(("SYNTHETIC FIXTURE / " if d["demo"] else "")+d["filename"]+" / "+d["created"]),style["Heading3"]),
+              Paragraph(escape(d["report"]["statement"]),style["BodyText"]),Spacer(1,10)]
+        for note in d["report"]["notices"]:data.append(Paragraph(escape(note),style["BodyText"]))
+        for f in d["report"]["findings"][:500]:
+            data.extend([Paragraph(escape(f'{f["label"]} / {f["status"]}'+(f' / {f["severity"]}' if f["severity"] else '')),style["Heading4"]),
+                 Paragraph(escape(f["final"]),style["BodyText"]),
+                 Paragraph(escape("Evidence: "+", ".join(f'{x["frame_id"][:8]} at {x["timestamp"]}s' for x in f["evidence"])),style["BodyText"])])
+        if len(d["report"]["findings"])>500:data.append(Paragraph("PDF limited to 500 findings. Complete data is available in JSON and CSV.",style["BodyText"]))
+        data.extend([Spacer(1,10),Paragraph(escape("Original SHA-256: "+d["sha"]),style["BodyText"])])
+        SimpleDocTemplate(buf,pagesize=A4,title="SiteGuards inspection report").build(data)
+        return Response(buf.getvalue(),media_type="application/pdf",headers=header)
+    raise HTTPException(404,"Unsupported export.")
+
+class GroundObject(BaseModel):
+    label:str=Field(min_length=1,max_length=64)
+    box:tuple[float,float,float,float]
+    @field_validator("box")
+    @classmethod
+    def normalized(cls,v):
+        x,y,X,Y=v
+        if not(0<=x<X<=1 and 0<=y<Y<=1):raise ValueError("An evidence box must be normalized and nonempty.")
+        return v
+
+class GroundFrame(BaseModel):
+    frame_id:str=Field(min_length=32,max_length=32)
+    objects:list[GroundObject]=Field(max_length=200)
+
+class GroundTruth(BaseModel):
+    frames:list[GroundFrame]=Field(min_length=1,max_length=12)
+    iou_threshold:float=Field(default=.5,gt=0,le=1)
+
+def metrics(pred,truth,threshold):
+    scored=[]; used=set(); tp=0
+    for p in sorted(pred,key=lambda x: x.get("score") or 0,reverse=True):
+        m=max(((pipeline.overlap(p["box"],r["box"]),i) for i,r in enumerate(truth) if i not in used and p["label"]==r["label"]),default=(0,-1))
+        if m[0]>=threshold:
+            used.add(m[1]);scored.append(m[0]);tp+=1
+    return tp,len(pred)-tp,len(truth)-tp,scored
+
+@app.post("/api/inspections/{ident}/evaluate")
+def evaluate(ident:str,body:GroundTruth,request:Request):
+    org=account(request)["org"]
+    with db() as c:r=ins_view(ins_get(c,org,ident),True)
+    if not r["report"]:raise HTTPException(409,"Complete an inspection first.")
+    actual={q["id"] for q in r["frames"]}; ids=[q.frame_id for q in body.frames]
+    if len(set(ids))!=len(ids) or not actual.issuperset(ids):
+        raise HTTPException(422,"Ground truth must use distinct frame IDs from this inspection.")
+    report=r["report"]; results={}
+    for variant in ("primary_only","verifier_only","two_pass_overlap"):
+        tp=fp=fn=0; values=[]
+        for entry in body.frames:
+            a=report["observations"]["primary"].get(entry.frame_id,[])
+            b=report["observations"]["verifier"].get(entry.frame_id,[])
+            pool= (a if variant=="primary_only" else b if variant=="verifier_only" else [p for p,v,_ in pipeline.reconcile(a,b) if p and v])
+            T,F,N,scores=metrics(pool,[x.model_dump() for x in entry.objects],body.iou_threshold)
+            tp+=T;fp+=F;fn+=N;values.extend(scores)
+        results[variant]={"tp":tp,"fp":fp,"fn":fn,"precision":round(tp/(tp+fp),4) if tp+fp else None,
+          "recall":round(tp/(tp+fn),4) if tp+fn else None,"f1":round(2*tp/(2*tp+fp+fn),4) if 2*tp+fp+fn else None,
+          "mean_iou":round(sum(values)/len(values),4) if values else None}
+    return {"inspection_id":ident,"source_sha256":r["sha"],"synthetic":r["demo"],"frame_count":len(ids),"frame_ids":ids,
+            "iou_threshold":body.iou_threshold,"labels":body.model_dump(),"variants":results,"calibration":"Not a field-safety benchmark."}

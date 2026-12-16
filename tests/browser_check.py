@@ -1,0 +1,45 @@
+"""Local browser acceptance check; creates and discards a temporary database."""
+import os,shutil,subprocess,sys,tempfile,time,urllib.request,socket
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+from backend.vision import fixture
+
+def run():
+    with tempfile.TemporaryDirectory() as temp:
+        with socket.socket() as bind:
+            bind.bind(('127.0.0.1',0)); port=bind.getsockname()[1]
+        base=f'http://127.0.0.1:{port}'
+        proc=subprocess.Popen([sys.executable,'-m','uvicorn','backend.app:app','--host','127.0.0.1','--port',str(port)],env={**os.environ,'SITEGUARDS_DATA':temp},stdout=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                try: urllib.request.urlopen(base+'/api/health',timeout=.4).close();break
+                except OSError: time.sleep(.10)
+            png=Path(temp)/'upload.png'; png.write_bytes(fixture())
+            with sync_playwright() as pw:
+                b=pw.chromium.launch(executable_path=None if os.environ.get('SITEGUARDS_BROWSER')=='managed' else os.environ.get('SITEGUARDS_BROWSER') or shutil.which('chromium') or None,args=['--no-sandbox'])
+                p=b.new_page(); errors=[];p.on('pageerror',lambda error:errors.append(str(error)))
+                p.goto(base)
+                p.locator('#authMode').click();p.locator('[name=username]').fill('browser.qa')
+                p.locator('[name=password]').fill('local-testing-only');p.locator('#authGo').click()
+                p.locator('#app').wait_for(state='visible')
+                p.locator('nav [data-page=sites]').click()
+                p.locator('#siteForm [name=name]').fill('Browser QA warehouse')
+                p.locator('#siteForm button[type=submit]').click()
+                p.get_by_text('Site created.',exact=True).wait_for()
+                p.locator('#topNew').click()
+                p.locator('#upForm input[type=file]').set_input_files(str(png))
+                p.locator('#upForm [name=type]').select_option('count')
+                p.locator('[name=count_label]').fill('qr');p.locator('[name=count]').fill('0')
+                p.locator('#upForm button[type=submit]').click()
+                p.get_by_text('contradicted',exact=True).first.wait_for(timeout=20000)
+                assert p.locator('#evidenceBoard img').evaluate('(img) => img.complete && img.naturalWidth > 0')
+                assert not errors,errors
+                p.set_viewport_size({'width':390,'height':844})
+                assert p.evaluate('document.documentElement.scrollWidth <= innerWidth')
+                p.locator('#logout').click()
+                p.locator('#authGo').wait_for(state='visible')
+                b.close()
+            print('PASS Chromium: account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, 390px layout, sign-out.')
+        finally:
+            proc.terminate();proc.wait(timeout=10)
+if __name__=='__main__':run()

@@ -1,0 +1,13 @@
+services:
+  siteguards:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      SITEGUARDS_DATA: /var/lib/siteguards
+      SITEGUARDS_SIGNUP_CODE: ${SITEGUARDS_SIGNUP_CODE:-}
+    volumes:
+      - siteguards-data:/var/lib/siteguards
+    init: true
+volumes:
+  siteguards-data:

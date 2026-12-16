@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light"><meta name="description" content="GuardSite evidence-first industrial inspection.">
+<title>GuardSite / Inspection Console</title><link rel="icon" type="image/svg+xml" href="/static/guardsite.svg"><link rel="stylesheet" href="/static/site.css"><script src="/static/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<div class="login" id="login">
+  <section class="welcome">
+    <div class="login-art" aria-hidden="true"><div class="grid"></div><div class="radar"></div><div class="radar r2"></div><div class="radar r3"></div><div class="beam"></div><div class="dot d1"></div><div class="dot d2"></div><div class="dot d3"></div><span class="art-label">01 / EVIDENCE GRID</span></div>
+    <div class="brand"><img class="mark" alt="" src="/static/guardsite.svg" width="38" height="38"><span>GUARDSITE<small>AI / INSPECTION SYSTEMS</small></span></div>
+    <p class="kicker">VISUAL VERIFICATION WORKSPACE</p><h1>Trust the<br><em>evidence.</em></h1><p>Inspect. Verify. Correct. Review visual observations before they become incident reports.</p>
+  </section>
+  <section class="login-panel">
+    <form id="authForm" class="panel">
+      <span class="kicker">SECURE LOCAL WORKSPACE</span>
+      <h2 id="authTitle">Sign in</h2><p id="authHelp" class="muted">Access your sites and inspection history.</p>
+      <label>Username<input name="username" required autocomplete="username" minlength="3" maxlength="80" placeholder="your username"></label>
+      <label>Password<input name="password" type="password" required minlength="10" maxlength="128" autocomplete="current-password" placeholder="10 characters or more"></label>
+      <label id="invite" hidden>Workspace invite (if configured)<input name="invite" type="password" autocomplete="off"></label>
+      <button class="primary" type="submit" id="authGo">Sign in</button><button type="button" class="textbutton" id="authMode">Create a new workspace</button>
+      <p class="foot-note">Prototype · not a safety certification. <a href="/static/alerts/index.html">Open the simulated Alert Lab</a>.</p>
+    </form>
+  </section>
+</div>
+<div id="app" class="shell" hidden>
+  <aside class="rail">
+    <div class="brand"><img class="mark" alt="" src="/static/guardsite.svg" width="38" height="38"><span>GUARDSITE<small>AI / CONTROL CONSOLE</small></span></div>
+    <nav aria-label="Workspace">
+      <button data-page="overview">◫ <span>Overview</span></button>
+      <button data-page="workspace">⊕ <span>Inspection</span></button>
+      <button data-page="incidents">◇ <span>Review queue</span></button>
+      <button data-page="sites">▤ <span>Sites &amp; policies</span></button>
+      <button data-page="inventory">▥ <span>Inventory</span></button>
+      <button data-page="evaluation">▦ <span>Evaluation</span></button>
+      <button data-page="models">◎ <span>System</span></button>
+      <a class="button alerts-entry" href="/static/alerts/index.html"><span aria-hidden="true">◇</span><span>Alert Lab</span></a>
+    </nav>
+    <footer><p class="kicker">RUNTIME / PROTOTYPE</p><p class="muted"><b class="live-dot"></b> Local workspace</p><button id="logout" type="button" class="quiet">Sign out</button></footer>
+  </aside>
+  <div class="body">
+    <header class="topbar"><div><span class="breadcrumb">WORKSPACE</span> / <b id="crumb">Overview</b></div><div class="top-controls"><button class="quiet" id="theme" title="Toggle theme" aria-label="Toggle theme">◐</button><span id="userTag" class="tag"></span><button class="primary" id="topNew">New inspection</button></div></header>
+    <main id="main" tabindex="-1"></main>
+    <footer class="base">GuardSite <span>•</span> Version 0.1 <span>•</span> Human review required for safety decisions.</footer>
+  </div>
+</div>
+</body></html>

@@ -1,0 +1,14 @@
+PRAGMA foreign_keys=ON;
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS account(id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL, org TEXT NOT NULL UNIQUE, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS session(token TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS site(id TEXT PRIMARY KEY, org TEXT NOT NULL, name TEXT NOT NULL, mode TEXT NOT NULL, rules TEXT NOT NULL, created TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS site_scope ON site(org,id);
+CREATE TABLE IF NOT EXISTS inspection(id TEXT PRIMARY KEY, org TEXT NOT NULL, site TEXT NOT NULL REFERENCES site(id), profile TEXT NOT NULL, zone TEXT NOT NULL, source TEXT NOT NULL, created TEXT NOT NULL, filename TEXT NOT NULL, mime TEXT NOT NULL, sha TEXT NOT NULL, demo INTEGER NOT NULL DEFAULT 0, duplicate_of TEXT, state TEXT NOT NULL, idx INTEGER DEFAULT -1, message TEXT NOT NULL DEFAULT '', frames TEXT NOT NULL DEFAULT '[]', report TEXT, error TEXT, claim TEXT);
+CREATE INDEX IF NOT EXISTS inspection_scope ON inspection(org,demo,created DESC);
+CREATE INDEX IF NOT EXISTS inspection_hash ON inspection(org,demo,sha);
+CREATE TABLE IF NOT EXISTS incident(id TEXT PRIMARY KEY, org TEXT NOT NULL, inspection_id TEXT NOT NULL REFERENCES inspection(id), finding TEXT NOT NULL, status TEXT NOT NULL, note TEXT NOT NULL, assignee TEXT, updated TEXT NOT NULL, UNIQUE(inspection_id,finding));
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, org TEXT NOT NULL, stamp TEXT NOT NULL, action TEXT NOT NULL, subject TEXT NOT NULL, payload TEXT);
+CREATE INDEX IF NOT EXISTS audit_subject ON audit(org,subject,id);
+CREATE TABLE IF NOT EXISTS inventory(org TEXT NOT NULL, site TEXT NOT NULL REFERENCES site(id), identifier TEXT NOT NULL, location TEXT NOT NULL, expected INTEGER NOT NULL, PRIMARY KEY(org,site,identifier));
+PRAGMA user_version=1;

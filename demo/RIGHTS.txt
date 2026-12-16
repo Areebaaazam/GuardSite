@@ -1,0 +1,4 @@
+GuardSite
+Copyright © 2026 Areeba Azam. All rights reserved for original GuardSite code and site material Areeba Azam owns.
+
+Except where applicable law or hosting terms permit it, written permission is required to copy, modify, redistribute, or reuse the covered code or materials. Public availability is not an open-source license. Third-party tools and dependencies retain their existing license terms. See the repository LICENSE for the full project notice.

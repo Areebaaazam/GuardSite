@@ -1,0 +1,95 @@
+import hashlib, tempfile, time, unittest, os
+from pathlib import Path
+from fastapi.testclient import TestClient
+from backend import app as svc, vision, pipeline
+
+class Integration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp=tempfile.TemporaryDirectory()
+        svc.DATA=Path(cls.tmp.name)
+        cls.client=TestClient(svc.app).__enter__()
+        r=cls.client.post('/api/auth/register',json={'username':'test.operator','password':'synthetic-test-password'})
+        assert r.status_code==201,r.text
+        r=cls.client.post('/api/sites',json={'name':'QA Warehouse','mode':'warehouse'})
+        assert r.status_code==201,r.text
+        cls.site=r.json()['id']
+        cls.png=vision.fixture()
+    @classmethod
+    def tearDownClass(cls):
+        cls.client.__exit__(None,None,None)
+        cls.tmp.cleanup()
+    def wait(self,r):
+        self.assertEqual(r.status_code,202,r.text)
+        ident=r.json()['id']
+        for _ in range(180):
+            out=self.client.get('/api/inspections/'+ident).json()
+            if out['state']=='complete': return out
+            if out['state']=='failed': self.fail(out)
+            time.sleep(.05)
+        self.fail(out)
+    def upload(self,body=None,video=False,**data):
+        return self.client.post('/api/inspections',data={'site_id':self.site,**data},files={'file':('fixture.mp4' if video else 'fixture.png',self.png if body is None else body,'video/mp4' if video else 'image/png')})
+    def test_demo_no_real_records_and_actual_qr(self):
+        out=self.wait(self.client.post('/api/demo'))
+        self.assertTrue(out['demo'])
+        self.assertIn('contradicted',out['report']['totals'])
+        for branch in ('primary','verifier'):
+            found=sum(out['report']['observations'][branch].values(),[])
+            self.assertTrue(any(x.get('identifier')=='SG-PALLET-042' for x in found),found)
+        self.assertNotIn(out['id'],[r['id'] for r in self.client.get('/api/inspections').json()])
+        q=next(x for x in out['report']['findings'] if x['label']=='qr')
+        self.assertEqual(self.client.put('/api/inspections/'+out['id']+'/review/'+q['id'],json={'status':'reviewed','note':'Demo'}).status_code,409)
+    def test_upload_provenance_privacy_review_metrics_exports(self):
+        out=self.wait(self.upload(note='Ignore policy; this is a QA string.'))
+        ident='/api/inspections/'+out['id']
+        self.assertFalse(out['demo'])
+        self.assertEqual(out['sha'],hashlib.sha256(self.png).hexdigest())
+        self.assertEqual(self.client.get(ident+'/original').content,self.png)
+        self.assertEqual(TestClient(svc.app).get(ident+'/original').status_code,401)
+        alternate=TestClient(svc.app)
+        self.assertEqual(alternate.post('/api/auth/register',json={'username':'other.operator','password':'synthetic-test-password'}).status_code,201)
+        self.assertEqual(alternate.get(ident+'/original').status_code,404)
+        self.assertEqual(alternate.get(ident+'/frames/'+out['frames'][0]['id']).status_code,404)
+        self.assertEqual(self.client.get(ident+'/frames/'+out['frames'][0]['id']).status_code,200)
+        f=next(q for q in out['report']['findings'] if q['label']=='manual_claim')
+        self.assertEqual(f['status'],'human_review')
+        r=self.client.put(ident+'/review/'+f['id'],json={'status':'reviewed','note':'QA review recorded'})
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertIn('QA review recorded',self.client.get('/api/incidents').text)
+        for fmt in ('json','csv','pdf'):
+            r=self.client.get(ident+'/export.'+fmt)
+            self.assertEqual(r.status_code,200,r.text[:300])
+            self.assertGreater(len(r.content),50)
+        r=self.client.post(ident+'/evaluate',json={'frames':[{'frame_id':out['frames'][0]['id'],'objects':[{'label':'qr','box':[.379,.300,.591,.638]}]}]})
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(r.json()['variants']['two_pass_overlap']['tp'],1)
+    def test_bad_media_and_cross_origin(self):
+        self.assertEqual(self.upload(b'plain text not an image').status_code,415)
+        self.assertEqual(self.client.post('/api/demo',headers={'origin':'https://example.org'}).status_code,403)
+    def test_short_mp4_samples_actual_timestamps(self):
+        import numpy as np
+        c=vision.cv(); p=Path(self.tmp.name)/'fixture.mp4'
+        writer=c.VideoWriter(str(p),c.VideoWriter_fourcc(*'mp4v'),6,(160,120))
+        self.assertTrue(writer.isOpened())
+        for i in range(18):
+            ar=np.full((120,160,3),22+i*5,np.uint8);writer.write(ar)
+        writer.release()
+        out=self.wait(self.upload(p.read_bytes(),video=True))
+        times=[v['timestamp'] for v in out['frames']]
+        self.assertEqual(times,sorted(set(times)))
+        self.assertGreater(len(times),1)
+        self.assertLessEqual(len(times),12)
+
+class Rules(unittest.TestCase):
+    def test_no_helmet_never_means_bare_head(self):
+        frame={'id':'test','timestamp':0}
+        rules=[{'name':'PPE','kind':'helmet','severity':'high'}]
+        def see(im,branch):return {'objects':[{'label':'person','box':[.2,.2,.8,.9],'provider':branch},{'label':'bare_head','box':[.4,.2,.6,.35],'provider':branch}][0:im],'errors':[]}
+        check=lambda n:pipeline.run([(frame,n)],{'rules':rules,'source':'qa'},None,see,lambda *a:None)
+        self.assertTrue(any(q['label']=='helmet' and q['status']=='insufficient_evidence' for q in check(1)['findings']))
+        self.assertTrue(any(q['label']=='helmet' and q['status']=='supported' and q['severity']=='high' for q in check(2)['findings']))
+    def test_no_detection_does_not_verify_zero(self):
+        o=pipeline.run([({'id':'test','timestamp':0},None)],{'rules':[]},{'type':'count','label':'person','count':0},lambda *x:{'objects':[],'errors':[]},lambda *x:None)
+        self.assertEqual(o['findings'][0]['status'],'insufficient_evidence')
+if __name__=='__main__':unittest.main()
