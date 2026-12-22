@@ -1,0 +1,57 @@
+name: Security browser acceptance
+on: [push]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt playwright httpx
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m unittest discover -s tests -v
+      - run: node --test tests/test_alert_lab.mjs
+      - run: SITEGUARDS_BROWSER=managed python -m tests.browser_check
+      - name: Verify static Pages replay and alerts
+        run: |
+          python -m http.server 8642 --bind 127.0.0.1 --directory docs >/tmp/static.log 2>&1 &
+          python - <<'PY'
+          import time, urllib.request
+          from playwright.sync_api import sync_playwright
+          url='http://127.0.0.1:8642'
+          for n in range(50):
+              try:
+                  urllib.request.urlopen(url, timeout=1).close()
+                  break
+              except OSError: time.sleep(.2)
+          with sync_playwright() as pw:
+              b=pw.chromium.launch()
+              for width in (1440,390):
+                  p=b.new_page(viewport={'width':width,'height':900},accept_downloads=True)
+                  errors=[]
+                  p.on('pageerror',lambda e:errors.append(str(e)))
+                  p.on('console',lambda m:errors.append(m.text) if m.type=='error' else None)
+                  p.goto(url)
+                  p.locator('#replay').click()
+                  p.wait_for_function("document.querySelector('#verdict').textContent === 'Contradicted'")
+                  for view in ('source','primary','verifier','match'):
+                      p.locator('[data-view="'+view+'"]').click()
+                      assert p.locator('#fixture-image').evaluate('(img)=>img.complete || img.loading !== "lazy"')
+                  with p.expect_download() as d: p.locator('#report').click()
+                  assert d.value.suggested_filename.endswith('.json')
+                  p.get_by_role('link',name='Open the Alert Lab').click()
+                  assert p.locator('#scenario option').count() >= 4
+                  for i in range(p.locator('#scenario option').count()):
+                      p.locator('#scenario').select_option(index=i)
+                      p.locator('#end').click()
+                      assert p.locator('#journal li').count()>0
+                      p.locator('#reset').click()
+                  assert not errors, errors
+                  p.close()
+                  print(f'PASS GuardSite static replay, report download and all alert scenarios at {width}px')
+              b.close()
+          PY
