@@ -2,7 +2,7 @@
 
 **Evidence before action.** GuardSite is Areeba Azam’s prototype for reviewing visual inspection claims in warehouses and construction environments. It compares two passes over a frame, records disagreements and links findings to the source pixels so a human can decide what deserves follow-up.
 
-[GitHub Pages demo (once deployed)](https://areebaaazam.github.io/GuardSite/) · [Run the local prototype](#run-the-local-prototype) · [Architecture](docs/ARCHITECTURE.md) · [Validation](docs/VALIDATION.md)
+[Open interactive demo](https://areebaaazam.github.io/GuardSite/) · [Run the local prototype](#run-the-local-prototype) · [Architecture](docs/ARCHITECTURE.md) · [Validation](docs/VALIDATION.md)
 
 Built by Areeba Azam · [LinkedIn](https://www.linkedin.com/in/areeba-azam-aa76ab358/) · [Portfolio](https://areebaaazam.github.io/areeba-portfolio/)
 
@@ -86,7 +86,7 @@ Then open [http://127.0.0.1:8000](http://127.0.0.1:8000). The generator exports 
 
 ## Alert Lab
 
-[Open the Alert Lab on GitHub Pages when deployed](https://areebaaazam.github.io/GuardSite/alerts/) or choose **Alert Lab** in the local console. The lab needs no account and does not access private workspace data. In the extracted Pages ZIP, serve the directory over HTTP and open `/alerts/`. All inputs, recipients and actions are fixtures. No camera, microphone, files, live detectors, provider keys or external notifications are used.
+[Open the Alert Lab on GitHub Pages](https://areebaaazam.github.io/GuardSite/alerts/) or choose **Alert Lab** in the local console. The lab needs no account and does not access private workspace data. In the extracted Pages ZIP, serve the directory over HTTP and open `/alerts/`. All inputs, recipients and actions are fixtures. No camera, microphone, files, live detectors, provider keys or external notifications are used.
 
 | Scenario | Replay rule | Simulated routing | Release boundary |
 | --- | --- | --- | --- |
