@@ -45,7 +45,6 @@ jobs:
                   assert d.value.suggested_filename.endswith('.json')
                   p.get_by_role('link',name='Open the Alert Lab').click()
                   expect(p.locator('#scenario option').nth(3)).to_be_attached()
-          assert p.locator('#scenario option').count() >= 4
                   for i in range(p.locator('#scenario option').count()):
                       p.locator('#scenario').select_option(index=i)
                       p.locator('#end').click()
