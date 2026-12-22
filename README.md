@@ -68,7 +68,7 @@ Open [http://127.0.0.1:8080](http://127.0.0.1:8080). Choose **Create a new works
 
 ### Settings and deployment boundary
 
-`SITEGUARDS_DATA` selects a private storage directory. The optional `SITEGUARDS_PRIMARY_WEIGHTS` and `SITEGUARDS_VERIFIER_WEIGHTS` settings require distinct, trusted local weights and a compatible Ultralytics runtime. Model class names constrain which rules can run. The supplied backend is for local evaluation only. Do not deploy it to the public internet as-is, publish workplace footage, or use its output to make safety or disciplinary decisions. No worker identity recognition, live surveillance or automated enforcement is implemented.
+`SITEGUARDS_DATA` selects a private storage directory. The optional `SITEGUARDS_PRIMARY_WEIGHTS` and `SITEGUARDS_VERIFIER_WEIGHTS` settings require distinct, trusted local weights and a compatible Ultralytics runtime. Model class names constrain which rules can run. The supplied backend is for local evaluation only. It rejects non-loopback Host headers, cross-site API requests and unbounded request bodies; authenticated media access and encrypted transport remain separate protections. The public replay uses a restrictive browser Content Security Policy and cannot access the local API. Do not deploy it to the public internet as-is, publish workplace footage, or use its output to make safety or disciplinary decisions. No worker identity recognition, live surveillance or automated enforcement is implemented.
 
 ## Reproduce and test
 

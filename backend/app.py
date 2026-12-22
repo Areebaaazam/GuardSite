@@ -10,6 +10,7 @@ from xml.sax.saxutils import escape
 from fastapi import FastAPI, Request, HTTPException, Response, UploadFile, File, Form, WebSocket
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field, field_validator
 from PIL import Image, UnidentifiedImageError
 from backend import vision, pipeline
@@ -54,6 +55,7 @@ async def lifespan(app):
     yield
 
 app=FastAPI(title="SiteGuards AI",version="0.1.0",lifespan=lifespan)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 app.mount("/static",StaticFiles(directory=ROOT/"frontend"),name="static")
 
 @app.middleware("http")
@@ -62,7 +64,19 @@ async def guards(request, call_next):
         origin=request.headers.get("origin")
         if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
             return Response('{"detail":"Cross-origin write denied."}',status_code=403,media_type="application/json")
-    length=request.headers.get("content-length","")
+    if request.headers.get("sec-fetch-site") == "cross-site" and request.url.path.startswith("/api"):
+        return Response('{"detail":"Cross-site API access denied."}',status_code=403,media_type="application/json")
+    # Check the session before Starlette parses or spools multipart data.
+    if request.method == "POST" and request.url.path == "/api/inspections" and not get_account(request.cookies.get(SESSION)):
+        return Response('{"detail":"Sign in to access this workspace."}',status_code=401,media_type="application/json")
+    lengths=request.headers.getlist("content-length")
+    length=lengths[0] if len(lengths)==1 else ""
+    # Only bounded, explicitly sized request bodies are accepted. This also
+    # prevents a chunked upload from being spooled before endpoint checks.
+    if request.headers.get("transfer-encoding") or len(lengths)>1 or (lengths and not length.isdigit()):
+        return Response('{"detail":"Invalid request body length."}',status_code=400,media_type="application/json")
+    if request.method in ("POST","PUT","PATCH") and request.headers.get("content-type") and not lengths:
+        return Response('{"detail":"Content-Length required."}',status_code=411,media_type="application/json")
     if length.isdigit() and int(length)>MAX+1024*1024:
         return Response('{"detail":"Request too large."}',status_code=413,media_type="application/json")
     r=await call_next(request)
@@ -70,6 +84,8 @@ async def guards(request, call_next):
         r.headers["Content-Security-Policy"]="default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
     r.headers["X-Content-Type-Options"]="nosniff"
     r.headers["Referrer-Policy"]="no-referrer"
+    r.headers["X-Frame-Options"]="DENY"
+    r.headers["Permissions-Policy"]="camera=(self), microphone=(), geolocation=()"
     if request.url.path.startswith("/api"): r.headers["Cache-Control"]="no-store"
     return r
 
@@ -387,7 +403,7 @@ async def ws(socket:WebSocket,ident:str):
     if not a:
         await socket.close(code=1008); return
     origin=socket.headers.get("origin")
-    if origin and origin.split("://",1)[-1]!=socket.headers.get("host"):
+    if origin and origin != ("https://" if socket.url.scheme=="wss" else "http://")+socket.headers.get("host",""):
         await socket.close(code=1008);return
     try:
         with db() as c: ins_get(c,a["org"],ident)

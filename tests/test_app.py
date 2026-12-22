@@ -8,7 +8,7 @@ class Integration(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp=tempfile.TemporaryDirectory()
         svc.DATA=Path(cls.tmp.name)
-        cls.client=TestClient(svc.app).__enter__()
+        cls.client=TestClient(svc.app,base_url="http://localhost").__enter__()
         r=cls.client.post('/api/auth/register',json={'username':'test.operator','password':'synthetic-test-password'})
         assert r.status_code==201,r.text
         r=cls.client.post('/api/sites',json={'name':'QA Warehouse','mode':'warehouse'})
@@ -46,8 +46,8 @@ class Integration(unittest.TestCase):
         self.assertFalse(out['demo'])
         self.assertEqual(out['sha'],hashlib.sha256(self.png).hexdigest())
         self.assertEqual(self.client.get(ident+'/original').content,self.png)
-        self.assertEqual(TestClient(svc.app).get(ident+'/original').status_code,401)
-        alternate=TestClient(svc.app)
+        self.assertEqual(TestClient(svc.app,base_url="http://localhost").get(ident+'/original').status_code,401)
+        alternate=TestClient(svc.app,base_url="http://localhost")
         self.assertEqual(alternate.post('/api/auth/register',json={'username':'other.operator','password':'synthetic-test-password'}).status_code,201)
         self.assertEqual(alternate.get(ident+'/original').status_code,404)
         self.assertEqual(alternate.get(ident+'/frames/'+out['frames'][0]['id']).status_code,404)
@@ -67,6 +67,16 @@ class Integration(unittest.TestCase):
     def test_bad_media_and_cross_origin(self):
         self.assertEqual(self.upload(b'plain text not an image').status_code,415)
         self.assertEqual(self.client.post('/api/demo',headers={'origin':'https://example.org'}).status_code,403)
+    def test_security_boundaries_before_body_parser(self):
+        self.assertEqual(self.client.get('/api/health',headers={'host':'untrusted.invalid'}).status_code,400)
+        self.assertEqual(self.client.post('/api/demo',headers={'sec-fetch-site':'cross-site'}).status_code,403)
+        self.assertEqual(self.client.post('/api/inspections',headers={'transfer-encoding':'chunked'},content=b'hello').status_code,400)
+        anon=TestClient(svc.app,base_url="http://localhost")
+        self.assertEqual(anon.post('/api/inspections',content=b'invalid multipart',headers={'content-type':'multipart/form-data; boundary=broken'}).status_code,401)
+        headers=self.client.get('/').headers
+        self.assertEqual(headers['x-frame-options'],'DENY')
+        self.assertIn('microphone=()',headers['permissions-policy'])
+
     def test_short_mp4_samples_actual_timestamps(self):
         import numpy as np
         c=vision.cv(); p=Path(self.tmp.name)/'fixture.mp4'
