@@ -21,7 +21,7 @@ jobs:
           python -m http.server 8642 --bind 127.0.0.1 --directory docs >/tmp/static.log 2>&1 &
           python - <<'PY'
           import time, urllib.request
-          from playwright.sync_api import sync_playwright
+          from playwright.sync_api import sync_playwright, expect
           url='http://127.0.0.1:8642'
           for n in range(50):
               try:
@@ -37,10 +37,10 @@ jobs:
                   p.on('console',lambda m:errors.append(m.text) if m.type=='error' else None)
                   p.goto(url)
                   p.locator('#replay').click()
-                  p.wait_for_function("document.querySelector('#verdict').textContent === 'Contradicted'")
+                  expect(p.locator('#verdict')).to_have_text('Contradicted')
                   for view in ('source','primary','verifier','match'):
                       p.locator('[data-view="'+view+'"]').click()
-                      assert p.locator('#fixture-image').evaluate('(img)=>img.complete || img.loading !== "lazy"')
+                      expect(p.locator('#fixture-image')).to_be_visible()
                   with p.expect_download() as d: p.locator('#report').click()
                   assert d.value.suggested_filename.endswith('.json')
                   p.get_by_role('link',name='Open the Alert Lab').click()
