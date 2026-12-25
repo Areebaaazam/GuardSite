@@ -73,35 +73,38 @@ function resultView(r){
  const f=ready?(r.report.findings.find(x=>x.id===state.selected)||r.report.findings[0]):null;
  if(f&&!state.selected)state.selected=f.id;
  const frame=(r.frames||[]).find(x=>x.id===state.frame)||(r.frames||[]).find(x=>x.id===f?.evidence?.[0]?.frame_id)||(r.frames||[])[0];
- const src=frame?.url || (r.mime!=="video/mp4"?r.original_url:null);
+ const retained=r.retention_state==="retained";
+ const src=retained?(frame?.url || (r.mime!=="video/mp4"?r.original_url:null)):null;
  const rev=f&&!r.demo;
  const overlays=(f?.evidence||[]).filter(x=>x.frame_id===frame?.id&&Array.isArray(x.box)).map((x,i)=>{
    const [a,b,c,d]=x.box;
    return '<div class="target '+(i%2?"alt":"")+'" style="left:'+(a*100)+'%;top:'+(b*100)+'%;width:'+((c-a)*100)+'%;height:'+((d-b)*100)+'%"><span>'+e(x.label)+'</span></div>';
  }).join("");
- const media=annotated=>src?'<div class="media-board" '+(annotated?'id="evidenceBoard"':"")+'><img src="'+e(src)+'" alt="'+(annotated?"Evidence with selected observation overlays":"Unannotated evidence frame")+'">'+(annotated?overlays+(state.draw?state.zonePoints.map(([x,y])=>'<i class="target alt" style="left:'+(x*100)+'%;top:'+(y*100)+'%;width:6px;height:6px"></i>').join(""):""):"")+'</div>':"Evidence will appear after decoding.";
+ const media=annotated=>src?'<div class="media-board" '+(annotated?'id="evidenceBoard"':"")+'><img src="'+e(src)+'" alt="'+(annotated?"Evidence with selected observation overlays":"Unannotated evidence frame")+'">'+(annotated?overlays+(state.draw?state.zonePoints.map(([x,y])=>'<i class="target alt" style="left:'+(x*100)+'%;top:'+(y*100)+'%;width:6px;height:6px"></i>').join(""):""):"")+'</div>':(retained?"Evidence will appear after decoding.":"Evidence media is unavailable after a retention removal request.");
  const filters=(r.frames||[]).map(x=>'<option '+(x.id===frame?.id?"selected":"")+' value="'+e(x.id)+'">'+e("Frame "+x.number+" · "+x.timestamp+" s")+'</option>').join("");
  return title(r.demo?"Synthetic QR inspection":"Inspection detail","02 / EVIDENCE WORKSPACE",r.filename+' · '+r.source+' · '+r.zone,
  button("New inspection",'data-cmd="new"'))+
  (r.demo?'<div class="callout warn"><b>Synthetic fixture.</b> The aisle image is synthetic and a deliberate zero-QR claim is supplied. Both QR detector passes process actual image pixels.</div>':'')+
  (r.duplicate_of?'<div class="callout">A prior inspection used the same SHA-256. This run is recorded separately; no incidents were duplicated automatically.</div>':'')+
  (r.error?'<div class="callout warn" role="alert">'+e(r.error)+'</div>':'')+
+ (!retained?'<div class="callout warn" role="status"><b>'+e(r.retention_state==="purged"?"Evidence media removed":"Evidence removal pending")+'</b><p>Original and frame access is blocked. Report metadata, findings, QR payloads and human review notes remain stored; this is not full-record erasure or secure disk wiping. JSON remains available and records the retention state.</p></div>':'')+
  '<div class="panel"><div class="subhead"><h2>'+e(r.message||"Processing source")+'</h2>'+status(r.state)+'</div><div class="steps">'+steps.map((n,i)=>'<span class="'+(r.idx===i?"active":"")+'">'+e((i+1)+" / "+n)+'</span>').join("")+'</div></div>'+
- '<div class="grid2 padtop"><section class="panel"><div class="subhead"><h2>Visual evidence</h2><a href="'+e(r.original_url)+'" target="_blank" rel="noopener">Open original</a></div>'+
- (filters?'<label>Evidence frame<select id="frameSelect">'+filters+'</select></label>':'')+
+ '<div class="grid2 padtop"><section class="panel"><div class="subhead"><h2>Visual evidence</h2>'+(retained?'<a href="'+e(r.original_url)+'" target="_blank" rel="noopener">Open original</a>':'')+'</div>'+
+ (retained&&filters?'<label>Evidence frame<select id="frameSelect">'+filters+'</select></label>':'')+
  '<div class="twoFrames"><div><div class="frame-label">ORIGINAL FRAME</div><div class="evidence">'+media(false)+'</div></div><div><div class="frame-label">SELECTED EVIDENCE</div><div class="evidence">'+media(true)+'</div></div></div>'+
  (f?.evidence?.length?'<div class="padtop">'+f.evidence.map(ev=>'<div class="meta">'+e(ev.provider+" / "+ev.label+" / "+ev.timestamp+" s")+'</div>').join("")+'</div>':'')+
- (!r.demo&&frame?'<div class="chip-row padtop">'+button(state.draw?"Cancel zone draw":"Draw a restricted zone",'data-cmd="drawZone"')+(state.draw?button("Save polygon ("+state.zonePoints.length+")",'data-cmd="saveZone" '+(state.zonePoints.length<3?"disabled":""),"primary"):"")+'</div>'+(state.draw?'<small>Click 3 or more corners on the selected evidence frame. Use the textarea on Sites for keyboard entry. Applies to future inspections for this camera view.</small>':''):"")+
+ (retained&&!r.demo&&frame?'<div class="chip-row padtop">'+button(state.draw?"Cancel zone draw":"Draw a restricted zone",'data-cmd="drawZone"')+(state.draw?button("Save polygon ("+state.zonePoints.length+")",'data-cmd="saveZone" '+(state.zonePoints.length<3?"disabled":""),"primary"):"")+'</div>'+(state.draw?'<small>Click 3 or more corners on the selected evidence frame. Use the textarea on Sites for keyboard entry. Applies to future inspections for this camera view.</small>':''):"")+
  '<p class="meta padtop">Original SHA-256 / '+e(r.sha)+'</p>'+
- (["complete","failed"].includes(r.state)?'<div class="padtop">'+button("Verify stored evidence",'data-cmd="integrity"')+
- (state.integrity?.id===r.id?'<div role="status" class="callout '+(state.integrity.result.status==="verified"?"":"warn")+'"><b>'+e(state.integrity.result.status==="verified"?"Stored evidence hashes matched":"Evidence needs attention")+'</b><p>'+e(state.integrity.result.scope)+'</p><p>'+e(state.integrity.result.checked_at)+'</p><ul>'+state.integrity.result.files.map(file=>'<li>'+e(file.id==="original"?"Original source":"Frame "+file.id.slice(0,8))+' · '+e(file.status)+'</li>').join("")+'</ul></div>':'<small> Compare actual stored bytes with the recorded SHA-256 digests.</small>')+'</div>':"")+'</section>'+
+ (retained&&["complete","failed"].includes(r.state)?'<div class="padtop">'+button("Verify stored evidence",'data-cmd="integrity"')+
+ (state.integrity?.id===r.id?'<div role="status" class="callout '+(state.integrity.result.status==="verified"?"":"warn")+'"><b>'+e(state.integrity.result.status==="verified"?"Stored evidence hashes matched":"Evidence needs attention")+'</b><p>'+e(state.integrity.result.scope)+'</p><p>'+e(state.integrity.result.checked_at)+'</p><ul>'+state.integrity.result.files.map(file=>'<li>'+e(file.id==="original"?"Original source":"Frame "+file.id.slice(0,8))+' · '+e(file.status)+'</li>').join("")+'</ul></div>':'<small> Compare actual stored bytes with the recorded SHA-256 digests.</small>')+'</div>':"")+
+ (["complete","failed"].includes(r.state)&&r.retention_state!=="purged"?'<div class="padtop">'+button(retained?"Remove stored evidence media":"Retry evidence removal",'data-cmd="purgeMedia"')+'<p class="muted">Removes source and derivatives, but retains the report and review records. Export anything needed before removing evidence.</p></div>':"")+'</section>'+
  '<section class="panel"><div class="subhead"><h2>Findings</h2><span class="tag">'+(ready?r.report.findings.length:0)+' RECORDED</span></div>'+
  (ready?'<div class="findings-scroll">'+(r.report.findings.length?r.report.findings.map(q=>'<article class="finding" aria-selected="'+(q.id===f?.id)+'"><div class="chip-row">'+status(q.status)+(q.severity?'<span class="severity">'+e(q.severity)+'</span>':'')+'</div><h3>'+e(q.label.replaceAll("_"," "))+'</h3><p>'+e(q.final)+'</p>'+button("Show this evidence",'data-finding="'+e(q.id)+'"',"quiet")+'</article>').join(""):empty("No localized findings. This does not show that the area is safe."))+'</div>':empty("Findings appear when processing completes."))+'</section></div>'+
  (ready?'<div class="panel padtop"><div class="subhead"><h2>Agent execution</h2><span class="tag">ACTUAL RUN</span></div>'+r.report.notices.map(n=>'<div class="callout warn">'+e(n)+'</div>').join("")+
  '<div class="agentlist">'+r.report.agents.map(a=>'<article class="agent">'+status(a.status)+' <small>'+e(a.ms)+" ms</small><b>"+e(a.name)+'</b><p>'+e(a.summary)+'</p><small>'+e(a.providers.join(" · "))+'</small>'+(a.errors||[]).map(x=>'<p role="alert">'+e(x)+'</p>').join("")+'</article>').join("")+'</div></div>'+
  '<div class="grid2 padtop"><section class="panel"><h2>Inspection report</h2><p class="muted">'+e(r.report.statement)+'</p>'+(f?'<p><b>Before:</b> '+e(f.initial)+'</p><p><b>After:</b> '+e(f.final)+'</p>':'')+
  (f?.policy?'<p><b>Internal rule:</b> '+e(f.policy.name+" v"+f.policy.version)+" · "+e(f.policy.reference)+'</p>':'')+
- '<div class="actions">'+["pdf","csv","json"].map(fmt=>'<a class="button" href="/api/inspections/'+e(r.id)+'/export.'+fmt+'">'+fmt.toUpperCase()+'</a>').join("")+'</div>'+
+ '<div class="actions">'+(retained?["pdf","csv","json"]:["json"]).map(fmt=>'<a class="button" href="/api/inspections/'+e(r.id)+'/export.'+fmt+'">'+fmt.toUpperCase()+'</a>').join("")+'</div>'+
  '<details class="padtop" id="history"><summary>Review history</summary><div class="audit"></div></details></section>'+
  '<section class="panel"><h2>Human review</h2>'+(rev?'<form id="reviewForm" data-id="'+e(f.id)+'"><label>Status<select name="status"><option>open</option><option>reviewed</option><option>resolved</option></select></label><label>Reviewer alias<input name="assignee" maxlength="80"></label><label>Evidence and corrective action notes<textarea name="note" required maxlength="1400"></textarea></label><button class="primary" type="submit">Save to review queue</button></form>':empty(r.demo?"Synthetic findings cannot write to the real incident queue.":"Select a finding to create a review."))+'</section></div>':'');
 }
@@ -160,6 +163,18 @@ document.addEventListener("click",async ev=>{
   if(!cmd)return;
   if(cmd==="new"){state.inspection=null;go("workspace");}
   if(cmd==="toggleDemo"){state.demo=!state.demo;await refresh();render();}
+  if(cmd==="purgeMedia"){
+    const id=state.inspection?.id,user=state.user;
+    if(!window.confirm("Permanently remove the stored original and evidence frame files for this inspection? Report metadata, findings, QR payloads and review notes will remain. This cannot be undone."))return;
+    x.disabled=true;
+    try {
+      await api("/inspections/"+id+"/media",{method:"DELETE",body:{confirm:"PURGE_MEDIA"}});
+      if(state.user===user&&state.inspection?.id===id){await openRun(id);await refresh();notice("Evidence media removed.");}
+    } catch(error) {
+      if(state.user===user&&state.inspection?.id===id)await openRun(id);
+      throw error;
+    }
+  }
   if(cmd==="integrity"){
     const id=state.inspection?.id, user=state.user;x.disabled=true;
     const result=await api("/inspections/"+id+"/integrity");
@@ -186,7 +201,7 @@ document.addEventListener("click",async ev=>{
     await api("/sites/"+site.id+"/rules",{method:"PUT",body:[...site.rules,{name:"Restricted zone · "+r.zone,kind:"restricted_zone",severity:"high",polygon:state.zonePoints,source_view:r.source,reference:"Manually traced in "+r.source+". Apply only to the same camera view."}]});
     state.draw=false;state.zonePoints=[];await refresh();render();notice("Zone saved for future inspections.");
   }
- }catch(err){notice(err.message);}finally{if(x?.isConnected&&["demo","integrity"].includes(cmd))x.disabled=false;}
+ }catch(err){notice(err.message);}finally{if(x?.isConnected&&["demo","integrity","purgeMedia"].includes(cmd))x.disabled=false;}
 });
 document.addEventListener("change",async ev=>{
  const a=ev.target;
