@@ -45,13 +45,28 @@ def run():
                 payload=json.loads(Path(download.value.path()).read_text())
                 assert payload['evidence_integrity']['status']=='verified'
                 assert payload['human_reviews'][0]['note'].startswith('Browser acceptance:')
+                p.once('dialog',lambda dialog:dialog.dismiss())
+                p.get_by_role('button',name='Remove stored evidence media',exact=True).click()
+                assert p.locator('#evidenceBoard img').is_visible()
+                p.once('dialog',lambda dialog:dialog.accept())
+                p.get_by_role('button',name='Remove stored evidence media',exact=True).click()
+                p.get_by_text('Evidence media removed',exact=True).wait_for()
+                assert not p.locator('#evidenceBoard img').count()
+                assert p.request.get(base+payload['original_url']).status==410
+                with p.expect_download() as retained_download:
+                    p.get_by_role('link',name='JSON',exact=True).click()
+                retained=json.loads(Path(retained_download.value.path()).read_text())
+                assert retained['retention_state']=='purged'
+                assert retained['evidence_integrity']['status']=='media_purged'
+                assert retained['human_reviews'][0]['note'].startswith('Browser acceptance:')
+                assert not (Path(temp)/'media'/retained['id']).exists()
                 assert not errors,errors
                 p.set_viewport_size({'width':390,'height':844})
                 assert p.evaluate('document.documentElement.scrollWidth <= innerWidth')
                 p.locator('#logout').click()
                 p.locator('#authGo').wait_for(state='visible')
                 b.close()
-            print('PASS Chromium: account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, 390px layout, sign-out.')
+            print('PASS Chromium: account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out.')
         finally:
             proc.terminate();proc.wait(timeout=10)
 if __name__=='__main__':run()
