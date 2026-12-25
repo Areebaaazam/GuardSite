@@ -33,13 +33,25 @@ def run():
                 p.locator('#upForm button[type=submit]').click()
                 p.get_by_text('contradicted',exact=True).first.wait_for(timeout=20000)
                 assert p.locator('#evidenceBoard img').evaluate('(img) => img.complete && img.naturalWidth > 0')
+                p.get_by_role('button',name='Verify stored evidence',exact=True).click()
+                p.get_by_text('Stored evidence hashes matched',exact=True).wait_for()
+                p.locator('#reviewForm [name=status]').select_option('reviewed')
+                p.locator('#reviewForm [name=note]').fill('Browser acceptance: reviewed synthetic sample as a real upload.')
+                p.locator('#reviewForm button[type=submit]').click()
+                p.get_by_text('Review saved.',exact=True).wait_for()
+                with p.expect_download() as download:
+                    p.get_by_role('link',name='JSON',exact=True).click()
+                import json
+                payload=json.loads(Path(download.value.path()).read_text())
+                assert payload['evidence_integrity']['status']=='verified'
+                assert payload['human_reviews'][0]['note'].startswith('Browser acceptance:')
                 assert not errors,errors
                 p.set_viewport_size({'width':390,'height':844})
                 assert p.evaluate('document.documentElement.scrollWidth <= innerWidth')
                 p.locator('#logout').click()
                 p.locator('#authGo').wait_for(state='visible')
                 b.close()
-            print('PASS Chromium: account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, 390px layout, sign-out.')
+            print('PASS Chromium: account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, 390px layout, sign-out.')
         finally:
             proc.terminate();proc.wait(timeout=10)
 if __name__=='__main__':run()
