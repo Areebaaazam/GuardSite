@@ -24,7 +24,7 @@ SECURE=os.getenv("SITEGUARDS_SECURE_COOKIES")=="1"
 USER_RE=re.compile(r"^[a-z0-9_.@-]{3,80}$")
 MODES={"construction","warehouse","industrial"}
 log=logging.getLogger("siteguards")
-pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix="inspect")
+pool=None
 rate={}
 rate_lock=threading.Lock()
 MAX_ACTIVE_INSPECTIONS=20
@@ -52,26 +52,57 @@ def audit(conn,org,action,subject,payload=None):
     conn.execute("INSERT INTO audit(org,stamp,action,subject,payload) VALUES(?,?,?,?,?)",
                  (org,stamp(),action,subject,dump(payload) if payload is not None else None))
 
+@contextmanager
+def workspace_lock(directory:Path):
+    """Prevent two live processes from recovering or writing the same workspace."""
+    directory.mkdir(parents=True,exist_ok=True)
+    # Keep this file in place; unlinking an active lock could allow another
+    # process to acquire a different inode. The OS releases it on process exit.
+    fd=os.open(directory/".workspace.lock",os.O_RDWR|os.O_CREAT|getattr(os,"O_NOFOLLOW",0),0o600)
+    try:
+        try:
+            if os.name=="nt":
+                import msvcrt
+                msvcrt.locking(fd,msvcrt.LK_NBLCK,1)
+            else:
+                import fcntl
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("Cannot lock workspace directory. Another GuardSite instance may be running; stop it before starting this one. Do not delete the lock file.") from exc
+        yield
+    finally:
+        os.close(fd)
+
 @asynccontextmanager
 async def lifespan(app):
-    (DATA/"media").mkdir(parents=True,exist_ok=True)
-    with db() as c:
-        c.executescript((ROOT/"backend/schema.sql").read_text())
-        # Preserve existing installations; retention columns are additive.
-        columns={row["name"] for row in c.execute("PRAGMA table_info(inspection)")}
-        if "retention_state" not in columns:
-            c.execute("ALTER TABLE inspection ADD COLUMN retention_state TEXT NOT NULL DEFAULT 'retained'")
-        if "purged_at" not in columns:
-            c.execute("ALTER TABLE inspection ADD COLUMN purged_at TEXT")
-        c.execute("PRAGMA user_version=2")
-        c.execute("DELETE FROM session WHERE expires<=?", (int(time.time()),))
-        c.execute("UPDATE inspection SET state='failed', error='Worker was interrupted. Re-upload to retry.' WHERE state IN ('queued','running')")
-        pending=[(r["org"],r["id"]) for r in c.execute("SELECT org,id FROM inspection WHERE retention_state='purge_pending' AND state IN ('complete','failed')")]
-    # A persisted request records explicit operator approval. A crash between
-    # filesystem removal and database completion is recoverable and fail-closed.
-    for org,ident in pending:
-        finish_media_purge(org,ident)
-    yield
+    global pool
+    with workspace_lock(DATA):
+        (DATA/"media").mkdir(parents=True,exist_ok=True)
+        with db() as c:
+            c.executescript((ROOT/"backend/schema.sql").read_text())
+            # Preserve existing installations; retention columns are additive.
+            columns={row["name"] for row in c.execute("PRAGMA table_info(inspection)")}
+            if "retention_state" not in columns:
+                c.execute("ALTER TABLE inspection ADD COLUMN retention_state TEXT NOT NULL DEFAULT 'retained'")
+            if "purged_at" not in columns:
+                c.execute("ALTER TABLE inspection ADD COLUMN purged_at TEXT")
+            c.execute("PRAGMA user_version=2")
+            c.execute("DELETE FROM session WHERE expires<=?", (int(time.time()),))
+            c.execute("UPDATE inspection SET state='failed', error='Worker was interrupted. Re-upload to retry.' WHERE state IN ('queued','running')")
+            pending=[(r["org"],r["id"]) for r in c.execute("SELECT org,id FROM inspection WHERE retention_state='purge_pending' AND state IN ('complete','failed')")]
+        # A persisted request records explicit operator approval. A crash between
+        # filesystem removal and database completion is recoverable and fail-closed.
+        for org,ident in pending:
+            finish_media_purge(org,ident)
+        # Hold the lock until every accepted job has finished on orderly
+        # shutdown. A hard process kill releases it and the next startup
+        # marks genuinely interrupted work failed.
+        pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix="inspect")
+        try:
+            yield
+        finally:
+            worker_pool,pool=pool,None
+            worker_pool.shutdown(wait=True,cancel_futures=False)
 
 app=FastAPI(title="SiteGuards AI",version="0.1.0",lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
@@ -79,6 +110,9 @@ app.mount("/static",StaticFiles(directory=ROOT/"frontend"),name="static")
 
 @app.middleware("http")
 async def guards(request, call_next):
+    if pool is None:
+        return Response('{"detail":"Workspace is not ready. Start GuardSite with its normal lifecycle."}',
+                        status_code=503,media_type="application/json",headers={"Cache-Control":"no-store"})
     if request.method in ("POST","PUT","PATCH","DELETE"):
         origin=request.headers.get("origin")
         if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
@@ -577,6 +611,8 @@ def frame(ident:str,key:str,request:Request):
 
 @app.websocket("/api/ws/{ident}")
 async def ws(socket:WebSocket,ident:str):
+    if pool is None:
+        await socket.close(code=1013); return
     a=get_account(socket.cookies.get(SESSION))
     if not a:
         await socket.close(code=1008); return

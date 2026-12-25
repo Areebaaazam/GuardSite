@@ -9,7 +9,7 @@ def run():
         with socket.socket() as bind:
             bind.bind(('127.0.0.1',0)); port=bind.getsockname()[1]
         base=f'http://127.0.0.1:{port}'
-        proc=subprocess.Popen([sys.executable,'-m','uvicorn','backend.app:app','--host','127.0.0.1','--port',str(port)],env={**os.environ,'SITEGUARDS_DATA':temp},stdout=subprocess.DEVNULL)
+        proc=subprocess.Popen([sys.executable,'-m','uvicorn','backend.app:app','--host','127.0.0.1','--port',str(port),'--workers','1','--lifespan','on'],env={**os.environ,'SITEGUARDS_DATA':temp},stdout=subprocess.DEVNULL)
         try:
             for _ in range(100):
                 try: urllib.request.urlopen(base+'/api/health',timeout=.4).close();break

@@ -194,7 +194,6 @@ class Integration(unittest.TestCase):
         self.assertEqual(actions.count('inspection_media_purged'),1)
 
     def test_media_purge_pending_is_fail_closed_and_restart_recovers(self):
-        import asyncio
         from unittest.mock import patch
         out=self.wait(self.upload())
         base='/api/inspections/'+out['id']
@@ -208,10 +207,9 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.client.get(base+'/integrity').json()['status'],'media_purge_pending')
         self.assertEqual(self.client.get(base+'/export.csv').status_code,409)
         # Startup completes only an already approved durable purge.
-        async def restart():
-            async with svc.lifespan(svc.app): pass
         unrelated=self.wait(self.upload())
-        asyncio.run(restart())
+        self.client.__exit__(None,None,None)
+        self.client.__enter__()
         self.assertFalse(root.exists())
         self.assertEqual(self.client.get(base).json()['retention_state'],'purged')
         self.assertTrue(svc.folder(unrelated['id']).exists())

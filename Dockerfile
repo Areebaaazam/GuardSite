@@ -9,4 +9,4 @@ COPY frontend frontend
 USER siteguards
 EXPOSE 8080
 HEALTHCHECK --interval=25s --timeout=3s CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8080/api/health',timeout=2)"
-CMD ["python","-m","uvicorn","backend.app:app","--host","0.0.0.0","--port","8080"]
+CMD ["python","-m","uvicorn","backend.app:app","--host","0.0.0.0","--port","8080","--workers","1","--lifespan","on"]

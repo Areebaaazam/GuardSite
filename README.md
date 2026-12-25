@@ -59,10 +59,12 @@ Authorized image or short video
 python3.12 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt
-python -m uvicorn backend.app:app --host 127.0.0.1 --port 8080
+python -m uvicorn backend.app:app --host 127.0.0.1 --port 8080 --workers 1 --lifespan on
 ```
 
 **Docker:** `docker compose up --build` uses local port 8080 and a named data volume. The Windows and Docker commands are supplied but were not exercised in this release.
+
+**Workspace ownership and recovery:** Run exactly one server process against each private `SITEGUARDS_DATA` directory. Starting a second updated server process on the same directory is refused before it changes SQLite, sessions, or media. Stop any older release before upgrading; it may not honor the new lock. Keep the persistent `.workspace.lock` file in place; it is not a stale-lock indicator, and deleting it while a process holds it is unsafe. Do not use multiple Uvicorn workers, disable ASGI lifespan, or put the workspace on an unverified shared/network filesystem. Stop the current process and wait for accepted inspections to finish before moving or backing up the directory. If it was forcibly terminated, the next startup marks interrupted jobs failed; the operator can re-upload to retry, and previously approved media removal is resumed. This is recovery, not automatic resumption of interrupted inference. No redundant-server or remote-storage deployment is supported.
 
 Open [http://127.0.0.1:8080](http://127.0.0.1:8080). Choose **Create a new workspace**, then **Run QR demo**. The local demo runs inference; the public replay does not. Real uploads stay out of demo totals. Webcam capture is manual and only sends a snapshot to the local app on explicit submission. Inventory reconciliation uses visible, matching QR items and an expected-item list, and does not mark obscured items absent.
 
