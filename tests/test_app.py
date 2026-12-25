@@ -19,6 +19,9 @@ class Integration(unittest.TestCase):
     def tearDownClass(cls):
         cls.client.__exit__(None,None,None)
         cls.tmp.cleanup()
+    def setUp(self):
+        with svc.rate_lock: svc.rate.clear()
+
     def wait(self,r):
         self.assertEqual(r.status_code,202,r.text)
         ident=r.json()['id']
@@ -61,11 +64,75 @@ class Integration(unittest.TestCase):
             r=self.client.get(ident+'/export.'+fmt)
             self.assertEqual(r.status_code,200,r.text[:300])
             self.assertGreater(len(r.content),50)
+            if fmt=='json':
+                self.assertEqual(r.json()['evidence_integrity']['status'],'verified')
+                self.assertEqual(r.json()['human_reviews'][0]['note'],'QA review recorded')
+            elif fmt=='csv':
+                self.assertIn('QA review recorded',r.text)
         r=self.client.post(ident+'/evaluate',json={'frames':[{'frame_id':out['frames'][0]['id'],'objects':[{'label':'qr','box':[.379,.300,.591,.638]}]}]})
         self.assertEqual(r.status_code,200,r.text)
         self.assertEqual(r.json()['variants']['two_pass_overlap']['tp'],1)
+    def test_evidence_integrity_detects_modified_missing_and_rejects_other_workspace(self):
+        out=self.wait(self.upload())
+        ident='/api/inspections/'+out['id']
+        self.assertEqual(self.client.get(ident+'/integrity').json()['status'],'verified')
+        anon=TestClient(svc.app,base_url="http://localhost")
+        self.assertEqual(anon.get(ident+'/integrity').status_code,401)
+        self.assertEqual(anon.post('/api/auth/register',json={'username':'integrity.other','password':'synthetic-test-password'}).status_code,201)
+        self.assertEqual(anon.get(ident+'/integrity').status_code,404)
+        root=svc.folder(out['id'])
+        (root/'original.png').write_bytes(b'tampered content')
+        self.assertEqual(self.client.get(ident+'/original').status_code,409)
+        key=out['frames'][0]['id']
+        (root/(key+'.png')).write_bytes(b'tampered frame')
+        self.assertEqual(self.client.get(ident+'/frames/'+key).status_code,409)
+        (root/(key+'.png')).unlink()
+        check=self.client.get(ident+'/integrity').json()
+        self.assertEqual(check['status'],'attention_required')
+        self.assertEqual([x['status'] for x in check['files']],['modified','missing'])
+        self.assertEqual(self.client.get(ident+'/frames/'+key).status_code,404)
+        self.assertEqual(self.client.get(ident+'/export.pdf').status_code,409)
+        self.assertEqual(self.client.get(ident+'/export.csv').status_code,409)
+        self.assertEqual(self.client.get(ident+'/export.json').json()['evidence_integrity']['status'],'attention_required')
+        (root/'original.png').unlink()
+        self.assertEqual(self.client.get(ident+'/original').status_code,404)
+
+    def test_demo_cannot_bypass_workspace_queue_limit(self):
+        from unittest.mock import patch
+        # Reserve all five slots without running workers; real API calls must
+        # share the same transactional reservation irrespective of route.
+        with patch.object(svc.pool,'submit') as mocked:
+            runs=[self.upload() for _ in range(5)]
+            self.assertTrue(all(r.status_code==202 for r in runs),[r.text for r in runs])
+            before=set((svc.DATA/'media').iterdir())
+            self.assertEqual(self.client.post('/api/demo').status_code,429)
+            self.assertEqual(self.upload().status_code,429)
+            self.assertEqual(set((svc.DATA/'media').iterdir()),before)
+            self.assertEqual(mocked.call_count,5)
+        for r in runs:
+            svc.update_job(r.json()['id'],state='failed')
+
+    def test_concurrent_workspaces_share_atomic_global_capacity(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        other=TestClient(svc.app,base_url="http://localhost")
+        self.assertEqual(other.post('/api/auth/register',json={'username':'queue.other','password':'synthetic-test-password'}).status_code,201)
+        with patch.object(svc,'MAX_ACTIVE_INSPECTIONS',1), patch.object(svc.pool,'submit') as mocked:
+            before=set((svc.DATA/'media').iterdir())
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results=list(pool.map(lambda client:client.post('/api/demo'),[self.client,other]))
+            self.assertEqual(sorted(r.status_code for r in results),[202,429])
+            self.assertEqual(mocked.call_count,1)
+            self.assertEqual(len(set((svc.DATA/'media').iterdir())-before),1)
+        svc.update_job(next(r.json()['id'] for r in results if r.status_code==202),state='failed')
+
     def test_bad_media_and_cross_origin(self):
         self.assertEqual(self.upload(b'plain text not an image').status_code,415)
+        from PIL import Image
+        from io import BytesIO
+        tiff=BytesIO()
+        Image.new("I",(2,2)).save(tiff,format="TIFF")
+        self.assertEqual(self.upload(tiff.getvalue()).status_code,415)
         self.assertEqual(self.client.post('/api/demo',headers={'origin':'https://example.org'}).status_code,403)
     def test_security_boundaries_before_body_parser(self):
         self.assertEqual(self.client.get('/api/health',headers={'host':'untrusted.invalid'}).status_code,400)
