@@ -9,7 +9,7 @@ const mode={"construction":"Construction","warehouse":"Warehouse","industrial":"
 const steps=["Primary inspector","Independent verifier","Safety & policy","Contradiction check","Adjudication","Final report"];
 const empty=msg=>'<div class="empty">'+e(msg)+'</div>';
 const datetime=s=>new Date(s).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"});
-let state={page:"overview",demo:false,user:null,sites:[],runs:[],inspection:null,selected:null,frame:null,records:[],siteChoice:"",zonePoints:[],draw:false};
+let state={page:"overview",demo:false,user:null,sites:[],runs:[],inspection:null,selected:null,frame:null,integrity:null,records:[],siteChoice:"",zonePoints:[],draw:false};
 let showRegister=false,socket=null,retimer=null,noticeTimer=null,stream=null,shot=null;
 function notice(msg){const t=$("#toast"); t.textContent=msg;t.hidden=false;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>t.hidden=true,5000);}
 async function api(path,opts={}){
@@ -28,7 +28,7 @@ $("#authForm").addEventListener("submit",async ev=>{
   ev.preventDefault();const f=new FormData(ev.currentTarget);const b=$("#authGo");b.disabled=true;
   try{const a=await api("/auth/"+(showRegister?"register":"login"),{method:"POST",headers:f.get("invite")?{"x-siteguards-invite":f.get("invite")}:undefined,body:{username:f.get("username"),password:f.get("password")}});ev.target.reset();await enter(a);}catch(err){notice(err.message);}finally{b.disabled=false;}
 });
-$("#logout").addEventListener("click",async()=>{try{await api("/auth/logout",{method:"POST"}); stopCamera(); stopTracking(); state.user=null;state.inspection=null;display(false);}catch(err){notice(err.message);}});
+$("#logout").addEventListener("click",async()=>{try{await api("/auth/logout",{method:"POST"}); stopCamera(); stopTracking(); state.user=null;state.inspection=null;state.integrity=null;display(false);}catch(err){notice(err.message);}});
 $("#theme").addEventListener("click",()=>{const v=document.documentElement.dataset.theme==="dark"?"light":"dark";document.documentElement.dataset.theme=v;localStorage.setItem("sg-theme",v);});
 if(["light","dark"].includes(localStorage.getItem("sg-theme")))document.documentElement.dataset.theme=localStorage.getItem("sg-theme");
 $("#topNew").addEventListener("click",()=>{state.inspection=null;go("workspace");});
@@ -92,7 +92,9 @@ function resultView(r){
  '<div class="twoFrames"><div><div class="frame-label">ORIGINAL FRAME</div><div class="evidence">'+media(false)+'</div></div><div><div class="frame-label">SELECTED EVIDENCE</div><div class="evidence">'+media(true)+'</div></div></div>'+
  (f?.evidence?.length?'<div class="padtop">'+f.evidence.map(ev=>'<div class="meta">'+e(ev.provider+" / "+ev.label+" / "+ev.timestamp+" s")+'</div>').join("")+'</div>':'')+
  (!r.demo&&frame?'<div class="chip-row padtop">'+button(state.draw?"Cancel zone draw":"Draw a restricted zone",'data-cmd="drawZone"')+(state.draw?button("Save polygon ("+state.zonePoints.length+")",'data-cmd="saveZone" '+(state.zonePoints.length<3?"disabled":""),"primary"):"")+'</div>'+(state.draw?'<small>Click 3 or more corners on the selected evidence frame. Use the textarea on Sites for keyboard entry. Applies to future inspections for this camera view.</small>':''):"")+
- '<p class="meta padtop">Original SHA-256 / '+e(r.sha)+'</p></section>'+
+ '<p class="meta padtop">Original SHA-256 / '+e(r.sha)+'</p>'+
+ (["complete","failed"].includes(r.state)?'<div class="padtop">'+button("Verify stored evidence",'data-cmd="integrity"')+
+ (state.integrity?.id===r.id?'<div role="status" class="callout '+(state.integrity.result.status==="verified"?"":"warn")+'"><b>'+e(state.integrity.result.status==="verified"?"Stored evidence hashes matched":"Evidence needs attention")+'</b><p>'+e(state.integrity.result.scope)+'</p><p>'+e(state.integrity.result.checked_at)+'</p><ul>'+state.integrity.result.files.map(file=>'<li>'+e(file.id==="original"?"Original source":"Frame "+file.id.slice(0,8))+' · '+e(file.status)+'</li>').join("")+'</ul></div>':'<small> Compare actual stored bytes with the recorded SHA-256 digests.</small>')+'</div>':"")+'</section>'+
  '<section class="panel"><div class="subhead"><h2>Findings</h2><span class="tag">'+(ready?r.report.findings.length:0)+' RECORDED</span></div>'+
  (ready?'<div class="findings-scroll">'+(r.report.findings.length?r.report.findings.map(q=>'<article class="finding" aria-selected="'+(q.id===f?.id)+'"><div class="chip-row">'+status(q.status)+(q.severity?'<span class="severity">'+e(q.severity)+'</span>':'')+'</div><h3>'+e(q.label.replaceAll("_"," "))+'</h3><p>'+e(q.final)+'</p>'+button("Show this evidence",'data-finding="'+e(q.id)+'"',"quiet")+'</article>').join(""):empty("No localized findings. This does not show that the area is safe."))+'</div>':empty("Findings appear when processing completes."))+'</section></div>'+
  (ready?'<div class="panel padtop"><div class="subhead"><h2>Agent execution</h2><span class="tag">ACTUAL RUN</span></div>'+r.report.notices.map(n=>'<div class="callout warn">'+e(n)+'</div>').join("")+
@@ -123,7 +125,7 @@ function models(){return title("System & capabilities","07 / RUNTIME STATUS","Th
 async function loadModels(){const el=$("#modelBody");try{const m=await api("/health");if(!el?.isConnected)return;el.innerHTML='<div class="subhead"><h2>Detector registry</h2>'+status(m.local_vision)+'</div>'+
  Object.entries({...m.capabilities.bundled,...m.capabilities.optional}).map(([k,v])=>'<div class="finding"><b>'+e(k.replaceAll("_"," "))+'</b><p>'+e(typeof v==="boolean"?(v?"Configured; validated during run":"Not configured"):v)+'</p></div>').join("")+
  '<p class="muted">Not inferred: '+e(m.capabilities.unsupported.join("; "))+'</p>';}catch(err){if(el?.isConnected)el.textContent=err.message;}}
-async function openRun(id){stopTracking();state.inspection=await api("/inspections/"+id);state.selected=null;state.frame=null;state.draw=false;state.zonePoints=[];go("workspace");}
+async function openRun(id){stopTracking();state.inspection=await api("/inspections/"+id);state.integrity=null;state.selected=null;state.frame=null;state.draw=false;state.zonePoints=[];go("workspace");}
 function track(id){
  stopTracking();
  let fallback=async()=>{if(state.page!=="workspace"||state.inspection?.id!==id)return;
@@ -158,6 +160,12 @@ document.addEventListener("click",async ev=>{
   if(!cmd)return;
   if(cmd==="new"){state.inspection=null;go("workspace");}
   if(cmd==="toggleDemo"){state.demo=!state.demo;await refresh();render();}
+  if(cmd==="integrity"){
+    const id=state.inspection?.id, user=state.user;x.disabled=true;
+    const result=await api("/inspections/"+id+"/integrity");
+    if(state.user!==user || state.inspection?.id!==id || state.page!=="workspace")return;
+    state.integrity={id,result};render();
+  }
   if(cmd==="demo"){x.disabled=true;const r=await api("/demo",{method:"POST"});state.demo=true;await openRun(r.id);}
   if(cmd==="camera"){
     if(!navigator.mediaDevices?.getUserMedia)throw Error("Webcam access requires HTTPS or localhost.");
@@ -178,7 +186,7 @@ document.addEventListener("click",async ev=>{
     await api("/sites/"+site.id+"/rules",{method:"PUT",body:[...site.rules,{name:"Restricted zone · "+r.zone,kind:"restricted_zone",severity:"high",polygon:state.zonePoints,source_view:r.source,reference:"Manually traced in "+r.source+". Apply only to the same camera view."}]});
     state.draw=false;state.zonePoints=[];await refresh();render();notice("Zone saved for future inspections.");
   }
- }catch(err){notice(err.message);}finally{if(x?.isConnected&&cmd==="demo")x.disabled=false;}
+ }catch(err){notice(err.message);}finally{if(x?.isConnected&&["demo","integrity"].includes(cmd))x.disabled=false;}
 });
 document.addEventListener("change",async ev=>{
  const a=ev.target;
