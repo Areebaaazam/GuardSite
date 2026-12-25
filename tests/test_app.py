@@ -126,6 +126,76 @@ class Integration(unittest.TestCase):
             self.assertEqual(len(set((svc.DATA/'media').iterdir())-before),1)
         svc.update_job(next(r.json()['id'] for r in results if r.status_code==202),state='failed')
 
+    def test_media_purge_requires_consent_owner_and_preserves_report(self):
+        out=self.wait(self.upload(note='Test retention record'))
+        base='/api/inspections/'+out['id']
+        payload={'confirm':'PURGE_MEDIA'}
+        key=out['frames'][0]['id']
+        root=svc.folder(out['id'])
+        self.assertTrue(root.exists())
+        f=next(q for q in out['report']['findings'] if q['label']=='manual_claim')
+        self.assertEqual(self.client.put(base+'/review/'+f['id'],json={'status':'reviewed','note':'Retain this review'}).status_code,200)
+        anon=TestClient(svc.app,base_url="http://localhost")
+        self.assertEqual(anon.request('DELETE',base+'/media',json=payload).status_code,401)
+        self.assertEqual(anon.post('/api/auth/register',json={'username':'retention.other','password':'synthetic-test-password'}).status_code,201)
+        self.assertEqual(anon.request('DELETE',base+'/media',json=payload).status_code,404)
+        self.assertEqual(self.client.request('DELETE',base+'/media',json={'confirm':'not-confirmed'}).status_code,422)
+        self.assertTrue(root.exists())
+        response=self.client.request('DELETE',base+'/media',json=payload)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json()['retention_state'],'purged')
+        self.assertFalse(root.exists())
+        self.assertEqual(self.client.get(base+'/original').status_code,410)
+        self.assertEqual(self.client.get(base+'/frames/'+key).status_code,410)
+        detail=self.client.get(base).json()
+        self.assertEqual(detail['retention_state'],'purged')
+        self.assertIsNone(detail['original_url'])
+        self.assertIsNone(detail['frames'][0]['url'])
+        self.assertEqual(self.client.get(base+'/integrity').json()['status'],'media_purged')
+        self.assertEqual(self.client.get(base+'/export.pdf').status_code,409)
+        report=self.client.get(base+'/export.json').json()
+        self.assertEqual(report['evidence_integrity']['status'],'media_purged')
+        self.assertEqual(report['human_reviews'][0]['note'],'Retain this review')
+        self.assertEqual(self.client.request('DELETE',base+'/media',json=payload).json(),response.json())
+        actions=[r['action'] for r in self.client.get(base+'/history').json()]
+        self.assertEqual(actions.count('inspection_media_purge_requested'),1)
+        self.assertEqual(actions.count('inspection_media_purged'),1)
+
+    def test_media_purge_pending_is_fail_closed_and_restart_recovers(self):
+        import asyncio
+        from unittest.mock import patch
+        out=self.wait(self.upload())
+        base='/api/inspections/'+out['id']
+        root=svc.folder(out['id'])
+        with patch.object(svc.shutil,'rmtree',side_effect=PermissionError('simulated locked media')):
+            response=self.client.request('DELETE',base+'/media',json={'confirm':'PURGE_MEDIA'})
+        self.assertEqual(response.status_code,503,response.text)
+        self.assertTrue(root.exists())
+        self.assertEqual(self.client.get(base).json()['retention_state'],'purge_pending')
+        self.assertEqual(self.client.get(base+'/original').status_code,410)
+        self.assertEqual(self.client.get(base+'/integrity').json()['status'],'media_purge_pending')
+        self.assertEqual(self.client.get(base+'/export.csv').status_code,409)
+        # Startup completes only an already approved durable purge.
+        async def restart():
+            async with svc.lifespan(svc.app): pass
+        unrelated=self.wait(self.upload())
+        asyncio.run(restart())
+        self.assertFalse(root.exists())
+        self.assertEqual(self.client.get(base).json()['retention_state'],'purged')
+        self.assertTrue(svc.folder(unrelated['id']).exists())
+        self.assertEqual(self.client.get('/api/inspections/'+unrelated['id']).json()['retention_state'],'retained')
+
+    def test_running_inspection_cannot_be_purged(self):
+        from unittest.mock import patch
+        with patch.object(svc.pool,'submit'):
+            r=self.upload()
+        self.assertEqual(r.status_code,202)
+        ident=r.json()['id']
+        response=self.client.request('DELETE','/api/inspections/'+ident+'/media',json={'confirm':'PURGE_MEDIA'})
+        self.assertEqual(response.status_code,409)
+        self.assertTrue(svc.folder(ident).exists())
+        svc.update_job(ident,state='failed')
+
     def test_bad_media_and_cross_origin(self):
         self.assertEqual(self.upload(b'plain text not an image').status_code,415)
         from PIL import Image
@@ -157,6 +227,31 @@ class Integration(unittest.TestCase):
         self.assertEqual(times,sorted(set(times)))
         self.assertGreater(len(times),1)
         self.assertLessEqual(len(times),12)
+
+class Migration(unittest.TestCase):
+    def test_v1_schema_retains_existing_records_after_upgrade(self):
+        import sqlite3,asyncio
+        prior=svc.DATA
+        with tempfile.TemporaryDirectory() as directory:
+            svc.DATA=Path(directory)
+            try:
+                # Construct an original v1 schema, then use the real new lifecycle.
+                v1=(svc.ROOT/'backend/schema.sql').read_text().replace(", retention_state TEXT NOT NULL DEFAULT 'retained', purged_at TEXT","").replace("user_version=2","user_version=1")
+                with sqlite3.connect(svc.DATA/'workspace.sqlite3') as c:
+                    c.executescript(v1)
+                    c.execute("INSERT INTO site VALUES(?,?,?,?,?,?)",('oldsite','oldorg','Existing site','warehouse','[]','2026-12-01'))
+                    c.execute("INSERT INTO inspection(id,org,site,profile,zone,source,created,filename,mime,sha,state) VALUES(?,?,?,?,?,?,?,?,?,?,?)",('a'*32,'oldorg','oldsite','{}','zone','source','2026-12-01','existing.png','image/png','0'*64,'complete'))
+                async def migrate():
+                    async with svc.lifespan(svc.app):pass
+                asyncio.run(migrate())
+                with svc.db() as c:
+                    row=c.execute("SELECT * FROM inspection WHERE id=?",('a'*32,)).fetchone()
+                    self.assertEqual(row['filename'],'existing.png')
+                    self.assertEqual(row['retention_state'],'retained')
+                    self.assertIsNone(row['purged_at'])
+                    self.assertEqual(c.execute('PRAGMA user_version').fetchone()[0],2)
+            finally:
+                svc.DATA=prior
 
 class Rules(unittest.TestCase):
     def test_no_helmet_never_means_bare_head(self):
