@@ -34,6 +34,10 @@ def stamp(): return datetime.now(timezone.utc).isoformat(timespec="seconds")
 def uid(): return uuid.uuid4().hex
 def dump(value): return json.dumps(value,ensure_ascii=True,allow_nan=False)
 def token_hash(s):return hashlib.sha256(s.encode()).hexdigest()
+def view_token(raw):
+    # A non-authorizing reference, separate from the HttpOnly bearer cookie.
+    # A stale console cannot accidentally issue actions in a different workspace.
+    return hashlib.sha256(("guardsite-console-v1:"+raw).encode()).hexdigest()
 
 @contextmanager
 def db():
@@ -81,6 +85,15 @@ async def guards(request, call_next):
             return Response('{"detail":"Cross-origin write denied."}',status_code=403,media_type="application/json")
     if request.headers.get("sec-fetch-site") == "cross-site" and request.url.path.startswith("/api"):
         return Response('{"detail":"Cross-site API access denied."}',status_code=403,media_type="application/json")
+    # Browser console requests are bound to the session that opened that view.
+    # A second tab can replace the shared browser cookie while the old view is
+    # still visible. Direct local API clients may continue using cookie auth.
+    reference=request.headers.get("x-siteguards-view")
+    if request.url.path.startswith("/api") and reference is not None:
+        raw=request.cookies.get(SESSION)
+        if not raw or len(raw)>200 or not re.fullmatch(r"[0-9a-f]{64}",reference) or not hmac.compare_digest(view_token(raw),reference):
+            return Response('{"detail":"The browser session changed. Sign in again.","code":"session_changed"}',
+                            status_code=409,media_type="application/json",headers={"Cache-Control":"no-store"})
     # Check the session before Starlette parses or spools multipart data.
     if request.method == "POST" and request.url.path == "/api/inspections" and not get_account(request.cookies.get(SESSION)):
         return Response('{"detail":"Sign in to access this workspace."}',status_code=401,media_type="application/json")
@@ -101,7 +114,7 @@ async def guards(request, call_next):
     r.headers["Referrer-Policy"]="no-referrer"
     r.headers["X-Frame-Options"]="DENY"
     r.headers["Permissions-Policy"]="camera=(self), microphone=(), geolocation=()"
-    if request.url.path.startswith("/api"): r.headers["Cache-Control"]="no-store"
+    if request.url.path.startswith("/api") or request.url.path=="/": r.headers["Cache-Control"]="no-store"
     return r
 
 @app.get("/",include_in_schema=False)
@@ -139,10 +152,15 @@ def password_hash(p,salt=None):
     key=hashlib.scrypt(p.encode(),salt=bytes.fromhex(salt),n=2**14,r=8,p=1,dklen=32,maxmem=64*1024**2)
     return salt+":"+key.hex()
 
-def issue(c,res,user):
+def issue(c,res,user,previous=None):
+    # Replace only the session in this browser; independent browser sessions
+    # remain valid. Do not revoke anything until successful authentication.
+    if previous and len(previous)<=200:
+        c.execute("DELETE FROM session WHERE token=?",(token_hash(previous),))
     raw=secrets.token_urlsafe(32); expire=24*3600
     c.execute("INSERT INTO session VALUES(?,?,?)",(token_hash(raw),user,int(time.time())+expire))
     res.set_cookie(SESSION,raw,httponly=True,samesite="strict",secure=SECURE,max_age=expire,path="/")
+    return view_token(raw)
 
 class Login(BaseModel):
     username:str=Field(min_length=3,max_length=80)
@@ -161,9 +179,9 @@ def register(body:Login,request:Request,response:Response):
         with db() as c:
             c.execute("INSERT INTO account VALUES(?,?,?,?,?)",(person,name,password_hash(body.password),org,stamp()))
             audit(c,org,"workspace_created",org)
-            issue(c,response,person)
+            reference=issue(c,response,person,request.cookies.get(SESSION))
     except sqlite3.IntegrityError: raise HTTPException(409,"That username is already registered.")
-    return {"username":name}
+    return {"username":name,"view_token":reference}
 
 @app.post("/api/auth/login")
 def login(body:Login,request:Request,response:Response):
@@ -173,8 +191,8 @@ def login(body:Login,request:Request,response:Response):
         ph=a["password"] if a else ("0"*32+":"+"0"*64)
         if not hmac.compare_digest(password_hash(body.password,ph.split(":")[0]),ph) or not a:
             raise HTTPException(401,"Incorrect username or password.")
-        issue(c,response,a["id"])
-        return {"username":a["username"]}
+        reference=issue(c,response,a["id"],request.cookies.get(SESSION))
+        return {"username":a["username"],"view_token":reference}
 
 @app.post("/api/auth/logout")
 def logout(request:Request,response:Response):
@@ -185,7 +203,7 @@ def logout(request:Request,response:Response):
     return {"ok":True}
 
 @app.get("/api/auth/me")
-def me(request:Request):return {"username":account(request)["username"]}
+def me(request:Request):return {"username":account(request)["username"],"view_token":view_token(request.cookies[SESSION])}
 
 @app.get("/api/health")
 def health():

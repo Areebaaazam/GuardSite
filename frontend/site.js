@@ -9,35 +9,96 @@ const mode={"construction":"Construction","warehouse":"Warehouse","industrial":"
 const steps=["Primary inspector","Independent verifier","Safety & policy","Contradiction check","Adjudication","Final report"];
 const empty=msg=>'<div class="empty">'+e(msg)+'</div>';
 const datetime=s=>new Date(s).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"});
-let state={page:"overview",demo:false,user:null,sites:[],runs:[],inspection:null,selected:null,frame:null,integrity:null,records:[],siteChoice:"",zonePoints:[],draw:false};
-let showRegister=false,socket=null,retimer=null,noticeTimer=null,stream=null,shot=null;
+const blankState=()=>({page:"overview",demo:false,user:null,sites:[],runs:[],inspection:null,selected:null,frame:null,integrity:null,records:[],siteChoice:"",zonePoints:[],draw:false});
+let state=blankState();
+let showRegister=false,socket=null,retimer=null,noticeTimer=null,stream=null,shot=null,trackingEpoch=0;
+let viewReference=null, viewEpoch=0, viewRequests=new AbortController(), evaluationURL=null, logoutReference=null;
+const sessionEvent="sg-session-change";
+class StaleView extends Error {}
+function requireView(epoch){if(epoch!==viewEpoch)throw new StaleView();}
 function notice(msg){const t=$("#toast"); t.textContent=msg;t.hidden=false;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>t.hidden=true,5000);}
+function fail(err){if(!(err instanceof StaleView)&&err?.name!=="AbortError")notice(err.message);}
+function setAuthLocked(yes){for(const el of $$("#authForm input,#authForm button"))if(el.id!=="retryLogout")el.disabled=yes;}
+function resetView(){
+  viewEpoch++;viewRequests.abort();viewRequests=new AbortController();
+  stopCamera();stopTracking();state=blankState();viewReference=null;
+  if(evaluationURL){URL.revokeObjectURL(evaluationURL);evaluationURL=null;}
+  $("#main").replaceChildren();$("#userTag").textContent="";$("#crumb").textContent="Overview";
+  $("#authForm").reset();if(showRegister)authMode();
+  clearTimeout(noticeTimer);$("#toast").textContent="";$("#toast").hidden=true;
+  display(false);
+}
+function announceSessionChange(){try{localStorage.setItem(sessionEvent,crypto.randomUUID());}catch{/* API view binding remains active */}}
+window.addEventListener("storage",ev=>{
+  if(ev.key!==sessionEvent)return;
+  resetView();logoutReference=null;$("#retryLogout").hidden=true;setAuthLocked(false);
+  notice("This browser session changed in another tab. Sign in again.");
+});
+window.addEventListener("pagehide",()=>{resetView();$("#retryLogout").hidden=!logoutReference;setAuthLocked(Boolean(logoutReference));});
+window.addEventListener("focus",async()=>{if(viewReference)try{await api("/auth/me");}catch(err){fail(err);}});
 async function api(path,opts={}){
-  if(opts.body && !(opts.body instanceof FormData) && typeof opts.body!=="string"){opts.headers={...opts.headers,"Content-Type":"application/json"};opts.body=JSON.stringify(opts.body);}
-  const r=await fetch("/api"+path,opts); const body=await r.json().catch(()=>({}));
-  if(!r.ok){let detail=body.detail;if(Array.isArray(detail))detail=detail.map(x=>x.msg).join("; ");throw Error(detail||"Request failed ("+r.status+")");}
+  const epoch=viewEpoch;
+  const authPath=["/auth/login","/auth/register","/auth/me"].includes(path);
+  if(!viewReference&&!authPath)throw new StaleView();
+  const headers={...opts.headers};
+  if(viewReference)headers["X-Siteguards-View"]=viewReference;
+  if(opts.body && !(opts.body instanceof FormData) && typeof opts.body!=="string"){headers["Content-Type"]="application/json";opts.body=JSON.stringify(opts.body);}
+  const r=await fetch("/api"+path,{...opts,headers,signal:viewRequests.signal,cache:"no-store"});const body=await r.json().catch(()=>({}));
+  requireView(epoch);
+  if(!r.ok){
+    if(viewReference&&(r.status===401||body.code==="session_changed")){
+      resetView();notice("Your session ended. Sign in again.");throw new StaleView();
+    }
+    let detail=body.detail;if(Array.isArray(detail))detail=detail.map(x=>x.msg).join("; ");throw Error(detail||"Request failed ("+r.status+")");
+  }
   return body;
 }
-async function refresh(){ [state.sites,state.runs]=await Promise.all([api("/sites"),api("/inspections?demo="+state.demo)]); }
-async function init(){try{const a=await api("/auth/me");await enter(a);}catch{display(false);}}
+async function refresh(){const epoch=viewEpoch;const values=await Promise.all([api("/sites"),api("/inspections?demo="+state.demo)]);requireView(epoch);[state.sites,state.runs]=values;}
+async function init(){setAuthLocked(true);try{const a=await api("/auth/me");await enter(a);}catch(err){if(!(err instanceof StaleView)&&err?.name!=="AbortError")resetView();}finally{if(!logoutReference)setAuthLocked(false);}}
 function display(yes){$("#app").hidden=!yes;$("#login").hidden=yes;}
-async function enter(a){state.user=a.username;$("#userTag").textContent=a.username;display(true);await refresh();go("overview");}
+async function enter(a){
+  resetView();
+  if(!a.username||!a.view_token)throw Error("The server did not establish a browser session.");
+  viewReference=a.view_token;state.user=a.username;
+  const epoch=viewEpoch;
+  try{await refresh();requireView(epoch);$("#userTag").textContent=a.username;go("overview");display(true);}
+  catch(err){if(epoch===viewEpoch)resetView();throw err;}
+}
 function authMode(){showRegister=!showRegister;$("#authTitle").textContent=showRegister?"Create workspace":"Sign in";$("#authGo").textContent=showRegister?"Create workspace":"Sign in";$("#authMode").textContent=showRegister?"Back to sign in":"Create a new workspace";$("#authHelp").textContent=showRegister?"Your media and reports are private to this local account.":"Access your sites and inspection history.";$("#invite").hidden=!showRegister;$("#authForm input[name=password]").autocomplete=showRegister?"new-password":"current-password";}
 $("#authMode").addEventListener("click",authMode);
 $("#authForm").addEventListener("submit",async ev=>{
-  ev.preventDefault();const f=new FormData(ev.currentTarget);const b=$("#authGo");b.disabled=true;
-  try{const a=await api("/auth/"+(showRegister?"register":"login"),{method:"POST",headers:f.get("invite")?{"x-siteguards-invite":f.get("invite")}:undefined,body:{username:f.get("username"),password:f.get("password")}});ev.target.reset();await enter(a);}catch(err){notice(err.message);}finally{b.disabled=false;}
+  ev.preventDefault();if(logoutReference)return;
+  const f=new FormData(ev.currentTarget);setAuthLocked(true);
+  try{const a=await api("/auth/"+(showRegister?"register":"login"),{method:"POST",headers:f.get("invite")?{"x-siteguards-invite":f.get("invite")}:undefined,body:{username:f.get("username"),password:f.get("password")}});announceSessionChange();await enter(a);}catch(err){fail(err);}finally{if(!logoutReference)setAuthLocked(false);}
 });
-$("#logout").addEventListener("click",async()=>{try{await api("/auth/logout",{method:"POST"}); stopCamera(); stopTracking(); state.user=null;state.inspection=null;state.integrity=null;display(false);}catch(err){notice(err.message);}});
+async function signOut(){
+  const reference=logoutReference||viewReference;
+  if(!reference)return;
+  resetView();logoutReference=reference;setAuthLocked(true);$("#retryLogout").hidden=true;
+  const epoch=viewEpoch;
+  try{
+    const r=await fetch("/api/auth/logout",{method:"POST",headers:{"X-Siteguards-View":reference},cache:"no-store",signal:viewRequests.signal});
+    requireView(epoch);
+    const body=await r.json().catch(()=>({}));requireView(epoch);
+    if(!r.ok&&body.code!=="session_changed")throw Error("Sign-out was not confirmed.");
+    logoutReference=null;setAuthLocked(false);
+    if(r.ok)announceSessionChange();
+  }catch(err){
+    if(epoch!==viewEpoch)return;
+    $("#retryLogout").hidden=false;notice("Server sign-out was not confirmed. Workspace is locked; retry sign-out.");
+  }
+}
+$("#logout").addEventListener("click",signOut);
+$("#retryLogout").addEventListener("click",signOut);
 $("#theme").addEventListener("click",()=>{const v=document.documentElement.dataset.theme==="dark"?"light":"dark";document.documentElement.dataset.theme=v;localStorage.setItem("sg-theme",v);});
 if(["light","dark"].includes(localStorage.getItem("sg-theme")))document.documentElement.dataset.theme=localStorage.getItem("sg-theme");
 $("#topNew").addEventListener("click",()=>{state.inspection=null;go("workspace");});
 function stopCamera(){if(stream){stream.getTracks().forEach(t=>t.stop()); stream=null;}shot=null;}
-function stopTracking(){if(socket){socket.close();socket=null;}clearTimeout(retimer);}
-function go(page){stopCamera();if(page!=="workspace")stopTracking();state.page=page;render();if(page==="workspace"&&state.inspection&&["queued","running"].includes(state.inspection.state))track(state.inspection.id);window.scrollTo(0,0);}
+function stopTracking(){trackingEpoch++;if(socket){socket.onmessage=socket.onclose=socket.onerror=null;socket.close();socket=null;}clearTimeout(retimer);retimer=null;}
+function go(page){if(!state.user)return;stopCamera();if(page!=="workspace")stopTracking();state.page=page;render();if(page==="workspace"&&state.inspection&&["queued","running"].includes(state.inspection.state))track(state.inspection.id);window.scrollTo(0,0);}
 function sitesOptions(selected=""){return state.sites.map(s=>'<option value="'+e(s.id)+'" '+(s.id===selected?"selected":"")+'>'+e(s.name)+" · "+e(mode[s.mode])+'</option>').join("");}
 function bysite(id){return state.sites.find(x=>x.id===id);}
-function render(){ const m=$("#main"); $("#crumb").textContent=names[state.page]; for(const b of $$("[data-page]")) b.setAttribute("aria-current",b.dataset.page===state.page?"page":"false");
+function render(){ if(!state.user)return; const m=$("#main"); $("#crumb").textContent=names[state.page]; for(const b of $$("[data-page]")) b.setAttribute("aria-current",b.dataset.page===state.page?"page":"false");
   const view={overview,workspace,incidents,sites,inventory,evaluation,models};
   m.innerHTML=view[state.page]();
   if(state.page==="incidents")loadReviews();
@@ -128,17 +189,40 @@ function models(){return title("System & capabilities","07 / RUNTIME STATUS","Th
 async function loadModels(){const el=$("#modelBody");try{const m=await api("/health");if(!el?.isConnected)return;el.innerHTML='<div class="subhead"><h2>Detector registry</h2>'+status(m.local_vision)+'</div>'+
  Object.entries({...m.capabilities.bundled,...m.capabilities.optional}).map(([k,v])=>'<div class="finding"><b>'+e(k.replaceAll("_"," "))+'</b><p>'+e(typeof v==="boolean"?(v?"Configured; validated during run":"Not configured"):v)+'</p></div>').join("")+
  '<p class="muted">Not inferred: '+e(m.capabilities.unsupported.join("; "))+'</p>';}catch(err){if(el?.isConnected)el.textContent=err.message;}}
-async function openRun(id){stopTracking();state.inspection=await api("/inspections/"+id);state.integrity=null;state.selected=null;state.frame=null;state.draw=false;state.zonePoints=[];go("workspace");}
+async function openRun(id){const epoch=viewEpoch;stopTracking();const result=await api("/inspections/"+id);requireView(epoch);state.inspection=result;state.integrity=null;state.selected=null;state.frame=null;state.draw=false;state.zonePoints=[];go("workspace");}
 function track(id){
  stopTracking();
- let fallback=async()=>{if(state.page!=="workspace"||state.inspection?.id!==id)return;
-  try{const data=await api("/inspections/"+id);state.inspection=data;render();if(!["complete","failed"].includes(data.state))retimer=setTimeout(fallback,850);else await refresh();}catch(err){notice(err.message);}
- };
+ const epoch=viewEpoch, tracking=trackingEpoch;
+ let busy=false;
+ const active=()=>epoch===viewEpoch&&tracking===trackingEpoch&&state.page==="workspace"&&state.inspection?.id===id;
+ const schedule=delay=>{if(active()&&!busy){clearTimeout(retimer);retimer=setTimeout(fallback,delay);}};
+ async function fallback(){
+   if(!active()||busy)return;
+   busy=true;clearTimeout(retimer);retimer=null;
+   try{
+     const data=await api("/inspections/"+id);
+     if(!active())return;
+     state.inspection=data;
+     // A terminal fetch is the one final render. Retire both websocket and
+     // polling before enabling review controls, so close/error cannot schedule
+     // a second result that replaces an operator's newly edited notes.
+     const terminal=["complete","failed"].includes(data.state);
+     if(terminal)stopTracking();
+     render();
+     if(terminal)await refresh();
+   }catch(err){fail(err);}
+   finally{busy=false;if(active())schedule(850);}
+ }
  const protocol=location.protocol==="https:"?"wss:":"ws:";
  socket=new WebSocket(protocol+"//"+location.host+"/api/ws/"+id);
- socket.onmessage=ev=>{ if(state.page!=="workspace"||state.inspection?.id!==id)return; const d=JSON.parse(ev.data); if(["complete","failed"].includes(d.state)){fallback();}else{state.inspection={...state.inspection,...d};render();}};
- socket.onclose=()=>{if(state.inspection?.id===id&&!["complete","failed"].includes(state.inspection.state))retimer=setTimeout(fallback,350);};
- socket.onerror=()=>{if(state.inspection?.id===id)retimer=setTimeout(fallback,500);};
+ socket.onmessage=ev=>{
+   if(!active())return;
+   const d=JSON.parse(ev.data);
+   if(["complete","failed"].includes(d.state))void fallback();
+   else if(!busy){state.inspection={...state.inspection,...d};render();}
+ };
+ socket.onclose=()=>schedule(350);
+ socket.onerror=()=>schedule(500);
 }
 function parseCSV(raw){
  const rows=[];let row=[],value="",quoted=false;
@@ -153,7 +237,7 @@ function parseCSV(raw){
  return rows.filter(r=>r.some(v=>v.trim())).map(r=>{if(!/^\d+$/.test((r[c]||"").trim()))throw Error("Expected quantities must be whole numbers.");return {identifier:r[a],location:r[b],expected:Number(r[c])};});
 }
 document.addEventListener("click",async ev=>{
- const x=ev.target.closest("button");const cmd=x?.dataset.cmd;
+ if(!state.user)return;const epoch=viewEpoch;const x=ev.target.closest("button");const cmd=x?.dataset.cmd;
  try{
   if(x?.dataset.page){go(x.dataset.page);return;}
   if(x?.dataset.run){await openRun(x.dataset.run);return;}
@@ -169,29 +253,29 @@ document.addEventListener("click",async ev=>{
     x.disabled=true;
     try {
       await api("/inspections/"+id+"/media",{method:"DELETE",body:{confirm:"PURGE_MEDIA"}});
-      if(state.user===user&&state.inspection?.id===id){await openRun(id);await refresh();notice("Evidence media removed.");}
+      if(epoch===viewEpoch&&state.user===user&&state.inspection?.id===id){await openRun(id);await refresh();notice("Evidence media removed.");}
     } catch(error) {
-      if(state.user===user&&state.inspection?.id===id)await openRun(id);
+      if(epoch===viewEpoch&&state.user===user&&state.inspection?.id===id)await openRun(id);
       throw error;
     }
   }
   if(cmd==="integrity"){
     const id=state.inspection?.id, user=state.user;x.disabled=true;
     const result=await api("/inspections/"+id+"/integrity");
-    if(state.user!==user || state.inspection?.id!==id || state.page!=="workspace")return;
+    if(epoch!==viewEpoch||state.user!==user || state.inspection?.id!==id || state.page!=="workspace")return;
     state.integrity={id,result};render();
   }
   if(cmd==="demo"){x.disabled=true;const r=await api("/demo",{method:"POST"});state.demo=true;await openRun(r.id);}
   if(cmd==="camera"){
     if(!navigator.mediaDevices?.getUserMedia)throw Error("Webcam access requires HTTPS or localhost.");
-    const v=$("#cam"); stream=await navigator.mediaDevices.getUserMedia({video:true,audio:false});
-    if(!v?.isConnected){stopCamera();return;}
-    v.srcObject=stream;v.hidden=false;await v.play(); $('[data-cmd="capture"]').disabled=false;$('[data-cmd="stopCamera"]').disabled=false;
+    const v=$("#cam");const acquired=await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+    if(epoch!==viewEpoch||!v?.isConnected){acquired.getTracks().forEach(t=>t.stop());return;}
+    stopCamera();stream=acquired;v.srcObject=stream;v.hidden=false;await v.play();requireView(epoch);if(!v.isConnected)return; $('[data-cmd="capture"]').disabled=false;$('[data-cmd="stopCamera"]').disabled=false;
   }
   if(cmd==="capture"){
     const v=$("#cam");if(!v?.videoWidth)throw Error("No live webcam image is available.");
     const c=document.createElement("canvas");c.width=v.videoWidth;c.height=v.videoHeight;c.getContext("2d").drawImage(v,0,0);
-    shot=await new Promise(resolve=>c.toBlob(resolve,"image/png"));
+    const captured=await new Promise(resolve=>c.toBlob(resolve,"image/png"));requireView(epoch);if(!v.isConnected)return;shot=captured;
     $("#shotState").textContent="Snapshot ready. Select Inspect to upload it.";$("#upForm input[name=source]").value="Local webcam snapshot";
   }
   if(cmd==="stopCamera"){const copy=shot;stopCamera();shot=copy;const v=$("#cam");v.srcObject=null;v.hidden=true;$('[data-cmd="capture"]').disabled=true;x.disabled=true;}
@@ -201,18 +285,18 @@ document.addEventListener("click",async ev=>{
     await api("/sites/"+site.id+"/rules",{method:"PUT",body:[...site.rules,{name:"Restricted zone · "+r.zone,kind:"restricted_zone",severity:"high",polygon:state.zonePoints,source_view:r.source,reference:"Manually traced in "+r.source+". Apply only to the same camera view."}]});
     state.draw=false;state.zonePoints=[];await refresh();render();notice("Zone saved for future inspections.");
   }
- }catch(err){notice(err.message);}finally{if(x?.isConnected&&["demo","integrity","purgeMedia"].includes(cmd))x.disabled=false;}
+ }catch(err){fail(err);}finally{if(x?.isConnected&&["demo","integrity","purgeMedia"].includes(cmd))x.disabled=false;}
 });
 document.addEventListener("change",async ev=>{
- const a=ev.target;
+ if(!state.user)return;const epoch=viewEpoch;const a=ev.target;
  if(a.name==="type"&&a.closest("#upForm")){$("#countFields").hidden=a.value!=="count";$("#noteField").hidden=a.value!=="manual";}
  if(a.id==="siteChoice"){state.siteChoice=a.value;render();}
  if(a.id==="frameSelect"){state.frame=a.value;state.zonePoints=[];render();}
  if(a.id==="invRun"){const o=$("#invResult");if(!a.value){o.innerHTML=empty("Choose a completed inspection.");return;}
-  try{const d=await api("/inspections/"+a.value+"/inventory");o.innerHTML=d.length?'<div class="table-scroll"><table class="table"><thead><tr><th>QR</th><th>Expected</th><th>Best visible count</th><th>Status</th></tr></thead><tbody>'+d.map(r=>'<tr><td>'+e(r.identifier)+'</td><td>'+e(r.expected??"—")+'</td><td>'+e(r.observed_best_frame)+'</td><td>'+status(r.classification)+'</td></tr>').join("")+'</tbody></table></div>':empty("No inventory or verified QR observations.");}catch(err){notice(err.message);}}
+  try{const selected=a.value;const d=await api("/inspections/"+selected+"/inventory");requireView(epoch);if(!o.isConnected||a.value!==selected)return;o.innerHTML=d.length?'<div class="table-scroll"><table class="table"><thead><tr><th>QR</th><th>Expected</th><th>Best visible count</th><th>Status</th></tr></thead><tbody>'+d.map(r=>'<tr><td>'+e(r.identifier)+'</td><td>'+e(r.expected??"—")+'</td><td>'+e(r.observed_best_frame)+'</td><td>'+status(r.classification)+'</td></tr>').join("")+'</tbody></table></div>':empty("No inventory or verified QR observations.");}catch(err){fail(err);}}
 });
 document.addEventListener("submit",async ev=>{
- const form=ev.target;if(!["upForm","siteForm","ruleForm","reviewForm","inventoryForm","evalForm"].includes(form.id))return;
+ const epoch=viewEpoch;const form=ev.target;if(!state.user||!["upForm","siteForm","ruleForm","reviewForm","inventoryForm","evalForm"].includes(form.id))return;
  ev.preventDefault();const data=new FormData(form);const b=$('button[type="submit"]',form);b.disabled=true;
  try{
   if(form.id==="siteForm"){let s=await api("/sites",{method:"POST",body:Object.fromEntries(data)});await refresh();state.siteChoice=s.id;render();notice("Site created.");}
@@ -228,15 +312,15 @@ document.addEventListener("submit",async ev=>{
   if(form.id==="reviewForm"){await api("/inspections/"+state.inspection.id+"/review/"+form.dataset.id,{method:"PUT",body:Object.fromEntries(data)});notice("Review saved.");form.reset();}
   if(form.id==="inventoryForm"){
     const file=data.get("csv");if(!file?.size||file.size>500000)throw Error("Pick a CSV under 500 KB.");
-    const rows=parseCSV(await file.text());const r=await api("/sites/"+data.get("site_id")+"/inventory",{method:"POST",body:rows});notice(r.rows+" inventory records saved.");
+    const rows=parseCSV(await file.text());requireView(epoch);if(!form.isConnected)return;const r=await api("/sites/"+data.get("site_id")+"/inventory",{method:"POST",body:rows});notice(r.rows+" inventory records saved.");
   }
   if(form.id==="evalForm"){
-    const payload=JSON.parse(data.get("truth"));const out=await api("/inspections/"+data.get("id")+"/evaluate",{method:"POST",body:payload});
+    const payload=JSON.parse(data.get("truth"));const out=await api("/inspections/"+data.get("id")+"/evaluate",{method:"POST",body:payload});requireView(epoch);if(!form.isConnected)return;
     $("#evalResult").innerHTML='<div class="callout">Computed on '+e(out.frame_count)+' supplied ground-truth frames. Blank metrics mean undefined, not zero.</div>'+
       '<div class="table-scroll"><table class="table"><thead><tr><th>Baseline</th><th>Precision</th><th>Recall</th><th>F1</th><th>Mean matched IoU</th></tr></thead><tbody>'+
       Object.entries(out.variants).map(([k,v])=>'<tr><td>'+e(k.replaceAll("_"," "))+'</td>'+["precision","recall","f1","mean_iou"].map(m=>'<td>'+e(v[m]??"—")+'</td>').join("")+'</tr>').join("")+'</tbody></table></div><a class="button padtop" id="evalDownload" download="siteguards-evaluation.json">Download metrics JSON</a>';
-    $("#evalDownload").href=URL.createObjectURL(new Blob([JSON.stringify(out,null,2)],{type:"application/json"}));
+    if(evaluationURL)URL.revokeObjectURL(evaluationURL);evaluationURL=URL.createObjectURL(new Blob([JSON.stringify(out,null,2)],{type:"application/json"}));$("#evalDownload").href=evaluationURL;
   }
- }catch(err){notice(err.message);}finally{if(b.isConnected)b.disabled=false;}
+ }catch(err){fail(err);}finally{if(b.isConnected)b.disabled=false;}
 });
 init();

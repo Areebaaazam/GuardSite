@@ -17,7 +17,7 @@ def run():
             png=Path(temp)/'upload.png'; png.write_bytes(fixture())
             with sync_playwright() as pw:
                 b=pw.chromium.launch(executable_path=None if os.environ.get('SITEGUARDS_BROWSER')=='managed' else os.environ.get('SITEGUARDS_BROWSER') or shutil.which('chromium') or None,args=['--no-sandbox'])
-                p=b.new_page(); errors=[];p.on('pageerror',lambda error:errors.append(str(error)))
+                context=b.new_context();p=context.new_page(); errors=[];p.on('pageerror',lambda error:errors.append(str(error)))
                 p.goto(base)
                 p.locator('#authMode').click();p.locator('[name=username]').fill('browser.qa')
                 p.locator('[name=password]').fill('local-testing-only');p.locator('#authGo').click()
@@ -36,7 +36,13 @@ def run():
                 p.get_by_role('button',name='Verify stored evidence',exact=True).click()
                 p.get_by_text('Stored evidence hashes matched',exact=True).wait_for()
                 p.locator('#reviewForm [name=status]').select_option('reviewed')
-                p.locator('#reviewForm [name=note]').fill('Browser acceptance: reviewed synthetic sample as a real upload.')
+                note='Browser acceptance: reviewed synthetic sample as a real upload.'
+                p.locator('#reviewForm [name=note]').fill(note)
+                # Terminal websocket close must not trigger another render that
+                # silently erases the operator's freshly entered review.
+                p.wait_for_timeout(1100)
+                assert p.locator('#reviewForm [name=note]').input_value()==note
+                assert p.locator('#reviewForm [name=status]').input_value()=='reviewed'
                 p.locator('#reviewForm button[type=submit]').click()
                 p.get_by_text('Review saved.',exact=True).wait_for()
                 with p.expect_download() as download:
@@ -63,10 +69,80 @@ def run():
                 assert not errors,errors
                 p.set_viewport_size({'width':390,'height':844})
                 assert p.evaluate('document.documentElement.scrollWidth <= innerWidth')
+                # A second tab shares the browser session and must also lose
+                # the previous workspace on sign-out. Separately hold a real
+                # successful old-account response across the account switch,
+                # deliberately omitting abort in this test-only wrapper.
+                # Model an authorized webcam permission result arriving
+                # after navigation and sign-out. No physical camera is used.
+                p.locator('#topNew').click()
+                p.evaluate("""()=>{
+                    Object.defineProperty(navigator.mediaDevices,'getUserMedia',{value:()=>new Promise(resolve=>{
+                        window.releaseOldCamera=()=>resolve({getTracks:()=>[{stop:()=>{window.oldCameraStopped=true;}}]});
+                    })});
+                }""")
+                p.get_by_role('button',name='Start webcam preview').click()
+                p.wait_for_function("()=>typeof window.releaseOldCamera==='function'",polling=100)
+                p.locator('nav [data-page=overview]').click()
+                p.get_by_role('button',name='upload.png',exact=True).wait_for()
+                peer=context.new_page();peer.goto(base)
+                peer.locator('#app').wait_for(state='visible')
+                peer.get_by_role('button',name='upload.png',exact=True).wait_for()
+                p.bring_to_front()
+                old_view=p.evaluate("viewReference")
+                former_cookie=next(c['value'] for c in context.cookies() if c['name']=='sg_session')
+                path='/api/inspections/'+retained['id']
+                p.evaluate("""path => {
+                    const real=window.fetch.bind(window);
+                    let captured=false;
+                    window.fetch=(input,options={})=>{
+                        if(input===path&&!captured){
+                            captured=true;
+                            return real(input,{...options,signal:undefined}).then(response=>new Promise(resolve=>{
+                                window.releaseOldRun=()=>resolve(response);
+                            }));
+                        }
+                        return real(input,options);
+                    };
+                }""",path)
+                p.get_by_role('button',name='upload.png',exact=True).click()
+                p.wait_for_function("()=>typeof window.releaseOldRun==='function'",polling=100)
+                p.route('**/api/auth/logout',lambda route:route.abort(),times=1)
+                p.locator('#logout').click()
+                p.locator('#retryLogout').wait_for(state='visible')
+                assert p.locator('#authGo').is_disabled()
+                assert p.locator('#main').inner_html()==''
+                assert p.locator('#userTag').inner_text()==''
+                assert p.evaluate("state.user===null && state.runs.length===0 && state.sites.length===0 && !viewReference")
+                p.locator('#retryLogout').click()
+                p.locator('#authGo').wait_for(state='visible')
+                p.wait_for_function("()=>!document.querySelector('#authGo').disabled")
+                peer.locator('#login').wait_for(state='visible')
+                assert peer.locator('#main').inner_html()==''
+                p.locator('#authMode').click();p.locator('[name=username]').fill('browser.second')
+                p.locator('[name=password]').fill('local-testing-only');p.locator('#authGo').click()
+                p.locator('#app').wait_for(state='visible')
+                assert p.locator('#userTag').inner_text()=='browser.second'
+                p.evaluate("window.releaseOldRun();window.releaseOldCamera()")
+                p.wait_for_function("()=>window.oldCameraStopped===true",polling=100)
+                p.wait_for_timeout(400)
+                assert p.get_by_text('No inspections yet.',exact=False).is_visible()
+                assert p.evaluate("state.inspection===null && state.runs.length===0 && state.sites.length===0")
+                assert 'upload.png' not in p.locator('#main').inner_html()
+                stale={'X-Siteguards-View':old_view}
+                assert p.request.post(base+'/api/sites',headers=stale,data={'name':'Stale write','mode':'warehouse'}).status==409
+                assert p.request.post(base+'/api/auth/logout',headers=stale).status==409
+                assert p.request.get(base+'/api/auth/me').json()['username']=='browser.second'
+                assert p.request.get(base+'/api/sites').json()==[]
+                old_context=b.new_context()
+                old_context.add_cookies([{'name':'sg_session','value':former_cookie,'url':base}])
+                assert old_context.request.get(base+'/api/auth/me').status==401
+                assert not errors,errors
                 p.locator('#logout').click()
                 p.locator('#authGo').wait_for(state='visible')
+                p.wait_for_function("()=>!document.querySelector('#authGo').disabled")
                 b.close()
-            print('PASS Chromium: account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out.')
+            print('PASS Chromium: account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out failure/retry, two-tab clearing, held old response fenced, synthetic late camera acquisition stopped, stale read/write/logout blocked, old cookie revoked.')
         finally:
             proc.terminate();proc.wait(timeout=10)
 if __name__=='__main__':run()

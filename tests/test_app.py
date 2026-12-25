@@ -33,6 +33,38 @@ class Integration(unittest.TestCase):
         self.fail(out)
     def upload(self,body=None,video=False,**data):
         return self.client.post('/api/inspections',data={'site_id':self.site,**data},files={'file':('fixture.mp4' if video else 'fixture.png',self.png if body is None else body,'video/mp4' if video else 'image/png')})
+    def test_browser_view_cannot_read_or_mutate_replaced_session(self):
+        browser=TestClient(svc.app,base_url="http://localhost")
+        independent=TestClient(svc.app,base_url="http://localhost")
+        owner={"username":"view.owner","password":"synthetic-test-password"}
+        response=browser.post('/api/auth/register',json=owner)
+        self.assertEqual(response.status_code,201)
+        old_cookie=browser.cookies.get(svc.SESSION)
+        old_view=response.json()['view_token']
+        self.assertNotEqual(old_view,old_cookie)
+        self.assertEqual(browser.get('/api/auth/me').json()['view_token'],old_view)
+        self.assertEqual(independent.post('/api/auth/login',json=owner).status_code,200)
+        # A failed login does not destroy the working session.
+        self.assertEqual(browser.post('/api/auth/login',json={**owner,'password':'wrong-password'}).status_code,401)
+        self.assertEqual(browser.get('/api/auth/me').status_code,200)
+        next_account={"username":"view.next","password":"synthetic-test-password"}
+        next_response=browser.post('/api/auth/register',json=next_account)
+        self.assertEqual(next_response.status_code,201)
+        current_view=next_response.json()['view_token']
+        self.assertNotEqual(old_view,current_view)
+        stale={"X-Siteguards-View":old_view}
+        self.assertEqual(browser.get('/api/sites',headers=stale).json()['code'],'session_changed')
+        self.assertEqual(browser.post('/api/sites',headers=stale,json={'name':'Cross-account write','mode':'warehouse'}).status_code,409)
+        self.assertEqual(browser.post('/api/auth/logout',headers=stale).status_code,409)
+        self.assertEqual(browser.get('/api/auth/me').json()['username'],next_account['username'])
+        self.assertEqual(browser.get('/api/sites').json(),[])
+        self.assertEqual(browser.post('/api/demo',headers={'X-Siteguards-View':'malformed'}).status_code,409)
+        self.assertEqual(browser.post('/api/sites',headers={'X-Siteguards-View':current_view},json={'name':'Current workspace','mode':'warehouse'}).status_code,201)
+        former=TestClient(svc.app,base_url="http://localhost",cookies={svc.SESSION:old_cookie})
+        self.assertEqual(former.get('/api/auth/me').status_code,401)
+        self.assertEqual(independent.get('/api/auth/me').json()['username'],owner['username'])
+        self.assertEqual(browser.get('/').headers['cache-control'],'no-store')
+
     def test_demo_no_real_records_and_actual_qr(self):
         out=self.wait(self.client.post('/api/demo'))
         self.assertTrue(out['demo'])
