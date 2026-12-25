@@ -47,7 +47,7 @@ Authorized image or short video
 
 1. **Submit:** Create a site and provide an authorized image or short clip, or start with the synthetic QR fixture.
 2. **Compare:** Inspect each pass and the matched boxes. When the passes disagree, leave the observation in the review queue.
-3. **Review:** Open the frame and provider details, add a human decision and export the evidence report. An unseen object is not proof of absence.
+3. **Review:** Open the frame and provider details, add a human decision and export the evidence report. Choose **Verify stored evidence** to compare current original and frame bytes with recorded SHA-256 hashes. The JSON report includes the integrity manifest and current human reviews; PDF and CSV also include human reviews and are blocked if evidence is missing or modified. JSON remains available with the failure statuses for investigation. The backend refuses to serve individual evidence files whose contents fail the recorded digest check. This check does not authenticate a person, prove signed provenance, or certify a site as safe. An unseen object is not proof of absence.
 
 ## Run the local prototype
 
@@ -68,7 +68,7 @@ Open [http://127.0.0.1:8080](http://127.0.0.1:8080). Choose **Create a new works
 
 ### Settings and deployment boundary
 
-`SITEGUARDS_DATA` selects a private storage directory. The optional `SITEGUARDS_PRIMARY_WEIGHTS` and `SITEGUARDS_VERIFIER_WEIGHTS` settings require distinct, trusted local weights and a compatible Ultralytics runtime. Model class names constrain which rules can run. The supplied backend is for local evaluation only. It rejects non-loopback Host headers, cross-site API requests and unbounded request bodies; authenticated media access and encrypted transport remain separate protections. The public replay uses a restrictive browser Content Security Policy and cannot access the local API. Do not deploy it to the public internet as-is, publish workplace footage, or use its output to make safety or disciplinary decisions. No worker identity recognition, live surveillance or automated enforcement is implemented.
+`SITEGUARDS_DATA` selects a private storage directory. The optional `SITEGUARDS_PRIMARY_WEIGHTS` and `SITEGUARDS_VERIFIER_WEIGHTS` settings require distinct, trusted local weights and a compatible Ultralytics runtime. Model class names constrain which rules can run. The supplied backend is for local evaluation only. Intake shares a transactional per-workspace limit of five active inspections and a global limit of twenty, including demo runs. It rejects non-loopback Host headers, cross-site API requests and unbounded request bodies; authenticated media access and encrypted transport remain separate protections. The public replay uses a restrictive browser Content Security Policy and cannot access the local API. Do not deploy it to the public internet as-is, publish workplace footage, or use its output to make safety or disciplinary decisions. No worker identity recognition, live surveillance or automated enforcement is implemented.
 
 ## Reproduce and test
 
