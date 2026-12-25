@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 from xml.sax.saxutils import escape
 
 from fastapi import FastAPI, Request, HTTPException, Response, UploadFile, File, Form, WebSocket
@@ -52,8 +53,20 @@ async def lifespan(app):
     (DATA/"media").mkdir(parents=True,exist_ok=True)
     with db() as c:
         c.executescript((ROOT/"backend/schema.sql").read_text())
+        # Preserve existing installations; retention columns are additive.
+        columns={row["name"] for row in c.execute("PRAGMA table_info(inspection)")}
+        if "retention_state" not in columns:
+            c.execute("ALTER TABLE inspection ADD COLUMN retention_state TEXT NOT NULL DEFAULT 'retained'")
+        if "purged_at" not in columns:
+            c.execute("ALTER TABLE inspection ADD COLUMN purged_at TEXT")
+        c.execute("PRAGMA user_version=2")
         c.execute("DELETE FROM session WHERE expires<=?", (int(time.time()),))
         c.execute("UPDATE inspection SET state='failed', error='Worker was interrupted. Re-upload to retry.' WHERE state IN ('queued','running')")
+        pending=[(r["org"],r["id"]) for r in c.execute("SELECT org,id FROM inspection WHERE retention_state='purge_pending' AND state IN ('complete','failed')")]
+    # A persisted request records explicit operator approval. A crash between
+    # filesystem removal and database completion is recoverable and fail-closed.
+    for org,ident in pending:
+        finish_media_purge(org,ident)
     yield
 
 app=FastAPI(title="SiteGuards AI",version="0.1.0",lifespan=lifespan)
@@ -393,11 +406,13 @@ def ins_get(c,org,id):
     return row
 
 def ins_view(r,full=False):
-    std= {k:r[k] for k in ("id","site","source","zone","created","filename","mime","sha","duplicate_of","state","idx","message","error")}
+    std= {k:r[k] for k in ("id","site","source","zone","created","filename","mime","sha","duplicate_of","state","idx","message","error","retention_state","purged_at")}
     std["demo"]=bool(r["demo"])
     if full:
         for col in ("profile","frames","report","claim"):std[col]=json.loads(r[col]) if r[col] else None
-        std["original_url"]=f'/api/inspections/{r["id"]}/original'
+        std["original_url"]=f'/api/inspections/{r["id"]}/original' if r["retention_state"]=="retained" else None
+        if r["retention_state"]!="retained":
+            for frame_item in std["frames"] or []:frame_item["url"]=None
     else:
         std["totals"]=json.loads(r["report"])["totals"] if r["report"] else {}
     return std
@@ -436,6 +451,13 @@ def check_file(path,expected,key):
     return result
 
 def evidence_integrity(d):
+    if d["retention_state"]!="retained":
+        # Do not treat intentionally purged evidence like unexplained corruption.
+        state=d["retention_state"]
+        keys=[("original",d["sha"])]+[(f["id"],f["sha256"]) for f in (d["frames"] or [])]
+        return {"status":"media_"+state,"checked_at":stamp(),
+                "files":[{"id":key,"expected_sha256":digest,"actual_sha256":None,"status":state} for key,digest in keys],
+                "scope":"Evidence media removal was requested by the workspace owner. The report and review records are retained; this is not a verified evidence export."}
     directory=folder(d["id"])
     files=[check_file(directory/source_leaf(d["mime"]),d["sha"],"original")]
     for item in d["frames"] or []:
@@ -452,10 +474,66 @@ def integrity(ident:str,request:Request):
         raise HTTPException(409,"Wait for evidence processing to finish.")
     return evidence_integrity(d)
 
+def media_access(r):
+    if r["retention_state"]!="retained":
+        raise HTTPException(410,"Evidence media was removed or is pending removal.")
+
+def finish_media_purge(org,ident):
+    # IDs are generated locally, but still validate before any filesystem action.
+    if not re.fullmatch(r"[0-9a-f]{32}",ident):
+        log.error("Invalid persisted inspection identifier; media removal refused.")
+        return False
+    with db() as c:
+        row=ins_get(c,org,ident)
+        if row["retention_state"]=="purged":return True
+        if row["retention_state"]!="purge_pending" or row["state"] not in ("complete","failed"):return False
+    directory=folder(ident)
+    try:
+        if directory.is_symlink() or directory.parent.is_symlink():
+            raise OSError("Unexpected symbolic link in media storage.")
+        try:
+            shutil.rmtree(directory)
+        except FileNotFoundError:
+            # A deleted directory is fine after a crash. A partially missing
+            # child is not proof that every other child was removed.
+            if directory.exists():raise
+        if directory.exists() or directory.is_symlink():raise OSError("Media directory remains.")
+    except OSError:
+        log.exception("Media removal remains pending for inspection %s",ident)
+        return False
+    with db() as c:
+        result=c.execute("UPDATE inspection SET retention_state='purged',purged_at=? WHERE org=? AND id=? AND retention_state='purge_pending'",(stamp(),org,ident))
+        if result.rowcount:
+            audit(c,org,"inspection_media_purged",ident)
+    return True
+
+class MediaPurge(BaseModel):
+    confirm:Literal["PURGE_MEDIA"]
+
+@app.delete("/api/inspections/{ident}/media")
+def purge_media(ident:str,body:MediaPurge,request:Request):
+    org=account(request)["org"]
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row=ins_get(c,org,ident)
+        if row["state"] not in ("complete","failed"):
+            raise HTTPException(409,"Wait for processing to finish before removing evidence media.")
+        if row["retention_state"]=="purged":
+            return {"retention_state":"purged","purged_at":row["purged_at"]}
+        if row["retention_state"]=="retained":
+            c.execute("UPDATE inspection SET retention_state='purge_pending' WHERE org=? AND id=?",(org,ident))
+            audit(c,org,"inspection_media_purge_requested",ident)
+    if not finish_media_purge(org,ident):
+        raise HTTPException(503,"Media removal is pending. Evidence access is blocked; retry after storage is available.")
+    with db() as c:
+        row=ins_get(c,org,ident)
+        return {"retention_state":row["retention_state"],"purged_at":row["purged_at"]}
+
 @app.get("/api/inspections/{ident}/original")
 def original(ident:str,request:Request):
     org=account(request)["org"]
     with db() as c:r=ins_get(c,org,ident)
+    media_access(r)
     path=folder(r["id"])/source_leaf(r["mime"])
     checked=check_file(path,r["sha"],"original")
     if checked["status"]=="missing":
@@ -468,6 +546,7 @@ def original(ident:str,request:Request):
 def frame(ident:str,key:str,request:Request):
     org=account(request)["org"]
     with db() as c:r=ins_get(c,org,ident)
+    media_access(r)
     item=next((x for x in json.loads(r["frames"]) if x["id"]==key),None)
     if not item:raise HTTPException(404,"Evidence not found.")
     path=folder(r["id"])/(key+".png")
