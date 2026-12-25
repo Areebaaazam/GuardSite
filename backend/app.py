@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import asyncio, csv, hashlib, hmac, io, json, logging, os, re, secrets, sqlite3, time, uuid, warnings
+import asyncio, csv, hashlib, hmac, io, json, logging, os, re, secrets, sqlite3, time, uuid, warnings, shutil, threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
@@ -25,6 +25,8 @@ MODES={"construction","warehouse","industrial"}
 log=logging.getLogger("siteguards")
 pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix="inspect")
 rate={}
+rate_lock=threading.Lock()
+MAX_ACTIVE_INSPECTIONS=20
 Image.MAX_IMAGE_PIXELS=16_000_000
 
 def stamp(): return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -95,11 +97,18 @@ def home(): return FileResponse(ROOT/"frontend/index.html")
 def throttle(req,scope,limit=12,seconds=300):
     now=time.monotonic()
     key=(scope,req.client.host if req.client else "local")
-    hits=[v for v in rate.get(key,[]) if now-v<seconds]
-    if len(hits)>=limit: raise HTTPException(429,"Too many attempts; try later.")
-    if len(rate)>2000:
-        rate.clear()
-    rate[key]=hits+[now]
+    # Never reset live counters merely because the registry grows. Prune
+    # expired entries under the same lock used for all limit decisions.
+    with rate_lock:
+        hits=[v for v in rate.get(key,[]) if now-v<seconds]
+        if len(hits)>=limit: raise HTTPException(429,"Too many attempts; try later.")
+        if len(rate)>=2000 and key not in rate:
+            for k, values in list(rate.items()):
+                if not values or now-values[-1]>=300:
+                    del rate[k]
+            if len(rate)>=2000:
+                raise HTTPException(429,"Too many attempts; try later.")
+        rate[key]=hits+[now]
 
 def get_account(raw):
     if not raw or len(raw)>200:return None
@@ -261,7 +270,7 @@ def media_type(p):
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error",Image.DecompressionBombWarning)
-                with Image.open(p) as im:
+                with Image.open(p,formats=("JPEG","PNG")) as im:
                     if im.format not in ("JPEG","PNG") or getattr(im,"is_animated",False): raise ValueError()
                     im.verify()
                     return "image/jpeg" if im.format=="JPEG" else "image/png"
@@ -303,6 +312,13 @@ def job(ident,p,mime,profile,claim):
 
 def create_inspection(org,profile,ident,p,filename,mime,sha,source,zone,demo,claim):
     with db() as c:
+        # Reserve queue capacity transactionally across all intake routes.
+        # A concurrent request cannot pass a stale count and then enqueue.
+        c.execute("BEGIN IMMEDIATE")
+        if c.execute("SELECT count(*) FROM inspection WHERE org=? AND state IN ('queued','running')",(org,)).fetchone()[0]>=5:
+            raise HTTPException(429,"Wait for an active inspection to finish first.")
+        if c.execute("SELECT count(*) FROM inspection WHERE state IN ('queued','running')").fetchone()[0]>=MAX_ACTIVE_INSPECTIONS:
+            raise HTTPException(429,"The inspection engine is busy. Try again shortly.")
         dup=c.execute("SELECT id FROM inspection WHERE org=? AND demo=? AND sha=? ORDER BY created LIMIT 1",(org,int(demo),sha)).fetchone()
         snapshot={**profile,"source":source,"zone":zone}
         c.execute("""INSERT INTO inspection(id,org,site,profile,zone,source,created,filename,mime,sha,demo,duplicate_of,state,claim)
@@ -310,7 +326,12 @@ def create_inspection(org,profile,ident,p,filename,mime,sha,source,zone,demo,cla
                   (ident,org,profile["id"],dump(snapshot),zone,source,stamp(),filename,mime,sha,int(demo),dup["id"] if dup else None,
                    "queued",dump(claim) if claim else None))
         audit(c,org,"inspection_queued",ident,{"demo":demo,"sha256":sha})
-    pool.submit(job,ident,p,mime,snapshot,claim)
+    try:
+        pool.submit(job,ident,p,mime,snapshot,claim)
+    except RuntimeError:
+        log.exception("Worker refused inspection %s",ident)
+        update_job(ident,state="failed",error="The inspection worker is unavailable. Re-upload to retry.",message="Unable to start inspection.")
+        return {"id":ident,"state":"failed","duplicate_of":dup["id"] if dup else None}
     return {"id":ident,"state":"queued","duplicate_of":dup["id"] if dup else None}
 
 @app.post("/api/inspections",status_code=202)
@@ -342,7 +363,11 @@ async def inspect(request:Request,site_id:str=Form(...),file:UploadFile=File(...
         if not any(d.iterdir()): d.rmdir()
         raise
     finally: await file.close()
-    return create_inspection(org,profile,ident,path,Path((file.filename or "upload").replace(chr(92),"/")).name[:160],mime,digest.hexdigest(),source,zone,False,claim)
+    try:
+        return create_inspection(org,profile,ident,path,Path((file.filename or "upload").replace(chr(92),"/")).name[:160],mime,digest.hexdigest(),source,zone,False,claim)
+    except HTTPException:
+        shutil.rmtree(d)
+        raise
 
 @app.post("/api/demo",status_code=202)
 def demo(request:Request,mode:str="warehouse"):
@@ -355,8 +380,12 @@ def demo(request:Request,mode:str="warehouse"):
         key=hashlib.sha256((org+"-demo-"+mode).encode()).hexdigest()[:32]
         c.execute("INSERT OR IGNORE INTO site VALUES(?,?,?,?,?,?)",(key,org,"Synthetic fixture: "+mode.title(),mode,"[]",stamp()))
         profile=site_get(c,org,key)
-    return create_inspection(org,profile,ident,path,"synthetic-qr-warehouse.png","image/png",hashlib.sha256(b).hexdigest(),
-                           "Synthetic fixture","Demo zone",True,{"type":"count","label":"qr","count":0})
+    try:
+        return create_inspection(org,profile,ident,path,"synthetic-qr-warehouse.png","image/png",hashlib.sha256(b).hexdigest(),
+                               "Synthetic fixture","Demo zone",True,{"type":"count","label":"qr","count":0})
+    except HTTPException:
+        shutil.rmtree(d)
+        raise
 
 def ins_get(c,org,id):
     row=c.execute("SELECT * FROM inspection WHERE id=? AND org=?",(id,org)).fetchone()
@@ -383,19 +412,71 @@ def inspection(ident:str,request:Request):
     org=account(request)["org"]
     with db() as c:return ins_view(ins_get(c,org,ident),True)
 
+def source_leaf(mime):
+    return {"image/jpeg":"original.jpg","image/png":"original.png","video/mp4":"original.mp4"}[mime]
+
+def check_file(path,expected,key):
+    result={"id":key,"expected_sha256":expected,"actual_sha256":None,"status":"unreadable"}
+    try:
+        # Do not follow a substituted link out of the owned evidence folder.
+        if path.is_symlink() or path.parent.is_symlink(): return result
+        if not path.is_file():
+            result["status"]="missing";return result
+        digest=hashlib.sha256()
+        size=0
+        with path.open("rb") as source:
+            while chunk:=source.read(256*1024):
+                size+=len(chunk)
+                if size>MAX: return result
+                digest.update(chunk)
+        result["actual_sha256"]=digest.hexdigest()
+        result["status"]="verified" if hmac.compare_digest(result["actual_sha256"],expected) else "modified"
+    except (OSError,TypeError):
+        pass
+    return result
+
+def evidence_integrity(d):
+    directory=folder(d["id"])
+    files=[check_file(directory/source_leaf(d["mime"]),d["sha"],"original")]
+    for item in d["frames"] or []:
+        files.append(check_file(directory/(item["id"]+".png"),item["sha256"],item["id"]))
+    return {"status":"verified" if all(f["status"]=="verified" for f in files) else "attention_required",
+            "checked_at":stamp(),"files":files,
+            "scope":"Compares stored file bytes with recorded SHA-256; not a signed proof of provenance or a safety certification."}
+
+@app.get("/api/inspections/{ident}/integrity")
+def integrity(ident:str,request:Request):
+    org=account(request)["org"]
+    with db() as c:d=ins_view(ins_get(c,org,ident),True)
+    if d["state"] not in ("complete","failed"):
+        raise HTTPException(409,"Wait for evidence processing to finish.")
+    return evidence_integrity(d)
+
 @app.get("/api/inspections/{ident}/original")
 def original(ident:str,request:Request):
     org=account(request)["org"]
     with db() as c:r=ins_get(c,org,ident)
-    leaf={"image/jpeg":"original.jpg","image/png":"original.png","video/mp4":"original.mp4"}[r["mime"]]
-    return FileResponse(folder(r["id"])/leaf,media_type=r["mime"])
+    path=folder(r["id"])/source_leaf(r["mime"])
+    checked=check_file(path,r["sha"],"original")
+    if checked["status"]=="missing":
+        raise HTTPException(404,"Original evidence unavailable.")
+    if checked["status"]!="verified":
+        raise HTTPException(409,"Original evidence failed its SHA-256 check.")
+    return FileResponse(path,media_type=r["mime"])
 
 @app.get("/api/inspections/{ident}/frames/{key}")
 def frame(ident:str,key:str,request:Request):
     org=account(request)["org"]
     with db() as c:r=ins_get(c,org,ident)
-    if not any(x["id"]==key for x in json.loads(r["frames"])):raise HTTPException(404,"Evidence not found.")
-    return FileResponse(folder(r["id"])/(key+".png"),media_type="image/png")
+    item=next((x for x in json.loads(r["frames"]) if x["id"]==key),None)
+    if not item:raise HTTPException(404,"Evidence not found.")
+    path=folder(r["id"])/(key+".png")
+    checked=check_file(path,item["sha256"],key)
+    if checked["status"]=="missing":
+        raise HTTPException(404,"Evidence frame unavailable.")
+    if checked["status"]!="verified":
+        raise HTTPException(409,"Evidence frame failed its SHA-256 check.")
+    return FileResponse(path,media_type="image/png")
 
 @app.websocket("/api/ws/{ident}")
 async def ws(socket:WebSocket,ident:str):
@@ -505,15 +586,22 @@ def csvsafe(v):
 @app.get("/api/inspections/{ident}/export.{fmt}")
 def export(ident:str,fmt:str,request:Request):
     org=account(request)["org"]
-    with db() as c:d=ins_view(ins_get(c,org,ident),True)
+    with db() as c:
+        d=ins_view(ins_get(c,org,ident),True)
+        d["human_reviews"]=[dict(x) for x in c.execute("SELECT finding,status,note,assignee,updated FROM incident WHERE org=? AND inspection_id=? ORDER BY updated,finding",(org,ident))]
     if not d["report"]:raise HTTPException(409,"No completed report to export.")
+    d["evidence_integrity"]=evidence_integrity(d)
+    if d["evidence_integrity"]["status"]!="verified" and fmt.casefold() in ("pdf","csv"):
+        raise HTTPException(409,"Evidence files need attention. Download the JSON integrity manifest for investigation.")
     fmt=fmt.casefold(); buf=io.BytesIO()
     header={"Content-Disposition":f'attachment; filename="siteguards-{d["id"][:10]}.{fmt}"'} if fmt in ("json","csv","pdf") else {}
     if fmt=="json":return Response(dump(d),media_type="application/json",headers=header)
     if fmt=="csv":
-        s=io.StringIO();w=csv.writer(s);w.writerow(["id","label","status","severity","initial","final","frame_ids"])
+        s=io.StringIO();w=csv.writer(s);w.writerow(["id","label","status","severity","initial","final","frame_ids","human_review_status","human_review_note","human_review_assignee","human_review_updated"])
+        reviews={r["finding"]:r for r in d["human_reviews"]}
         for f in d["report"]["findings"]:
-            w.writerow([csvsafe(f[k]) for k in ("id","label","status","severity","initial","final")]+[csvsafe(" ".join(e["frame_id"] for e in f["evidence"]))])
+            review=reviews.get(f["id"],{})
+            w.writerow([csvsafe(f[k]) for k in ("id","label","status","severity","initial","final")]+[csvsafe(" ".join(e["frame_id"] for e in f["evidence"]))]+[csvsafe(review.get(k)) for k in ("status","note","assignee","updated")])
         return Response(s.getvalue(),media_type="text/csv",headers=header)
     if fmt=="pdf":
         from reportlab.platypus import SimpleDocTemplate,Paragraph,Spacer
@@ -524,10 +612,15 @@ def export(ident:str,fmt:str,request:Request):
               Paragraph(escape(("SYNTHETIC FIXTURE / " if d["demo"] else "")+d["filename"]+" / "+d["created"]),style["Heading3"]),
               Paragraph(escape(d["report"]["statement"]),style["BodyText"]),Spacer(1,10)]
         for note in d["report"]["notices"]:data.append(Paragraph(escape(note),style["BodyText"]))
+        data.append(Paragraph(escape("Evidence integrity: stored SHA-256 hashes matched at "+d["evidence_integrity"]["checked_at"]+". This is not a signed provenance guarantee."),style["BodyText"]))
+        reviews={r["finding"]:r for r in d["human_reviews"]}
         for f in d["report"]["findings"][:500]:
             data.extend([Paragraph(escape(f'{f["label"]} / {f["status"]}'+(f' / {f["severity"]}' if f["severity"] else '')),style["Heading4"]),
                  Paragraph(escape(f["final"]),style["BodyText"]),
                  Paragraph(escape("Evidence: "+", ".join(f'{x["frame_id"][:8]} at {x["timestamp"]}s' for x in f["evidence"])),style["BodyText"])])
+            if f["id"] in reviews:
+                r=reviews[f["id"]]
+                data.append(Paragraph(escape("Human review: "+r["status"]+" / "+(r["assignee"] or "Unassigned")+" / "+r["updated"]+" / "+r["note"]),style["BodyText"]))
         if len(d["report"]["findings"])>500:data.append(Paragraph("PDF limited to 500 findings. Complete data is available in JSON and CSV.",style["BodyText"]))
         data.extend([Spacer(1,10),Paragraph(escape("Original SHA-256: "+d["sha"]),style["BodyText"])])
         SimpleDocTemplate(buf,pagesize=A4,title="SiteGuards inspection report").build(data)
