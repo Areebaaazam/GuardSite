@@ -8,3 +8,13 @@
 ## Alert Lab policy checks
 
 Nine deterministic Node tests passed for the 3-minute warning, 10-minute escalation, clear-before/escalation-boundary behavior, source outages, fresh-observation restart, opt-in freezer help, urgent welfare checks, role routing and separate acknowledgement. These tests use synthetic events and do not measure safety detector accuracy. No real equipment, monitoring connection, emergency dispatch, or audible alert was tested.
+
+## December 26, 2026 — secure evidence handoff candidate
+
+Local regression run on CPython 3.12.16, pinned app requirements and fallback headless Chromium:
+- 10 Python integration/rule tests passed (2.577 seconds). Covers authenticated and cross-workspace evidence integrity, missing/modified source and frame rejection, export restrictions and JSON integrity manifest, persisted human review export, invalid image/TIFF rejection, transactional queue reservation (including concurrent different-workspace requests and demo cap), original QR inference and MP4 sampling.
+- 9 deterministic Alert Lab policy tests passed.
+- Browser test passed: register account, create site, upload fixture through the real upload form, two-pass QR contradiction, visible evidence, verify stored digests, save human review, download JSON report and check integrity/review fields, 390px layout without overflow, sign out. Chromium was a separately installed test binary, not a product dependency.
+- Git object integrity check and parser verification of 21 tracked images, JSON, SVG and JavaScript assets passed. No corrupted tracked asset was identified.
+- Direct pinned dependency audit returned Pillow 13.0.0 advisory [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9). The affected ImageMath integer operations are not used; uploads already exclude TIFF and now explicitly restrict Pillow decoding to JPEG and PNG. No fixed release was available on PyPI at test time. Track the advisory; the audit is not a clean bill of health and Pillow remains pinned pending a tested upstream release.
+- Integrity checks are not cryptographic signatures: a privileged local process with write access to both media and SQLite could change both. Review exports contain the current saved human decisions; they do not imply regulatory compliance. No actual field footage, installed Windows, Docker, multi-tenant hosting, continuous CCTV ingestion or live safety alarms were tested. Deployment remains evaluation-only.
