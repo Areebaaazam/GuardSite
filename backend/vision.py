@@ -134,21 +134,31 @@ def frames(path, mime, max_frames=12):
         return
     cap=c.VideoCapture(str(path))
     try:
-        fps=cap.get(c.CAP_PROP_FPS); n=int(cap.get(c.CAP_PROP_FRAME_COUNT))
-        if not cap.isOpened() or not math.isfinite(fps) or not fps or n<1:
-            raise ValueError("Video could not be opened or does not provide a valid frame rate.")
-        if n/fps>180 or cap.get(c.CAP_PROP_FRAME_WIDTH)*cap.get(c.CAP_PROP_FRAME_HEIGHT)>16_000_000:
+        if not cap.isOpened():
+            raise ValueError("Video could not be opened. Re-upload a playable MP4.")
+        fps=cap.get(c.CAP_PROP_FPS); count=cap.get(c.CAP_PROP_FRAME_COUNT)
+        width=cap.get(c.CAP_PROP_FRAME_WIDTH); height=cap.get(c.CAP_PROP_FRAME_HEIGHT)
+        if not all(math.isfinite(v) and v>0 for v in (fps,count,width,height)) or count<1 or count!=int(count):
+            raise ValueError("Video does not provide valid frame-rate, frame-count or dimension metadata. Re-upload a playable MP4.")
+        n=int(count); duration=n/fps
+        if duration>180 or width*height>16_000_000:
             raise ValueError("Videos are limited to three minutes and 16 megapixels per frame.")
-        samples=max(1,min(max_frames,math.ceil(n/fps/2)))
-        success=0
-        for i in sorted({min(n-1,round(n*j/samples)) for j in range(samples)}):
-            cap.set(c.CAP_PROP_POS_FRAMES,i)
+        samples=max(1,min(max_frames,math.ceil(duration/2)))
+        # Deliberate sparse sampling is documented; losing planned samples is
+        # not. Fail the inspection rather than quietly issue a partial report.
+        plan=sorted({min(n-1,round(n*j/samples)) for j in range(samples)})
+        for i in plan:
+            if not cap.set(c.CAP_PROP_POS_FRAMES,i):
+                raise ValueError(f"Video decoder could not seek to planned frame {i}. No inspection report was produced; re-upload a playable MP4.")
             ok,frame=cap.read()
-            if ok and frame is not None:
-                pos=cap.get(c.CAP_PROP_POS_FRAMES)
-                actual=round(pos)-1 if pos>0 else i
-                yield actual,round(actual/fps,3),frame
-                success+=1
-        if not success: raise ValueError("No valid video frames were decoded.")
+            if not ok or frame is None or not frame.size:
+                raise ValueError(f"Video decoder could not read planned frame {i}. No inspection report was produced; re-upload a playable MP4.")
+            pos=cap.get(c.CAP_PROP_POS_FRAMES)
+            if not math.isfinite(pos) or abs(pos-(i+1))>0.01:
+                raise ValueError(f"Video decoder could not verify planned frame {i}. No inspection report was produced; re-upload a playable MP4.")
+            h,w=frame.shape[:2]
+            if h<1 or w<1 or h*w>16_000_000:
+                raise ValueError("Decoded video frames exceed the supported dimensions. No inspection report was produced.")
+            yield i,round(i/fps,3),frame
     finally:
         cap.release()

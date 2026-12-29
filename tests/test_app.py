@@ -258,6 +258,47 @@ class Integration(unittest.TestCase):
         self.assertGreater(len(times),1)
         self.assertLessEqual(len(times),12)
 
+
+    def test_partial_or_unverifiable_video_cannot_publish_report(self):
+        from unittest.mock import patch
+        import numpy as np
+        c=vision.cv(); p=Path(self.tmp.name)/'sample-plan.mp4'
+        writer=c.VideoWriter(str(p),c.VideoWriter_fourcc(*'mp4v'),2,(120,80))
+        self.assertTrue(writer.isOpened())
+        for i in range(12): writer.write(np.full((80,120,3),i,np.uint8))
+        writer.release(); body=p.read_bytes()
+        class FaultyCapture:
+            def __init__(self,fault):self.fault=fault;self.i=0;self.released=False
+            def isOpened(self):return True
+            def get(self,k):
+                if self.fault=='invalid_metadata' and k==c.CAP_PROP_FPS:return -2.
+                return {c.CAP_PROP_FPS:2.,c.CAP_PROP_FRAME_COUNT:12.,c.CAP_PROP_FRAME_WIDTH:120.,c.CAP_PROP_FRAME_HEIGHT:80.,c.CAP_PROP_POS_FRAMES:self.i+(0 if self.fault=='position' and self.i==4 else 1)}[k]
+            def set(self,k,i):self.i=i;return not(self.fault=='seek' and i==4)
+            def read(self):
+                if self.fault=='read' and self.i==4:return False,None
+                return True,np.zeros((80,120,3),dtype=np.uint8)
+            def release(self):self.released=True
+        for fault,expected in [('read','read planned frame 4'),('seek','seek to planned frame 4'),('position','verify planned frame 4'),('invalid_metadata','valid frame-rate')]:
+            with self.subTest(fault=fault):
+                cap=FaultyCapture(fault)
+                with patch.object(c,'VideoCapture',return_value=cap):
+                    response=self.upload(body,video=True)
+                    self.assertEqual(response.status_code,202,response.text)
+                    ident='/api/inspections/'+response.json()['id']
+                    for _ in range(180):
+                        out=self.client.get(ident).json()
+                        if out['state'] in ('failed','complete'):break
+                        time.sleep(.05)
+                self.assertEqual(out['state'],'failed',out)
+                self.assertIn(expected,out['error'])
+                self.assertIsNone(out['report'])
+                self.assertTrue(cap.released)
+                self.assertEqual(len(out['frames']),0 if fault=='invalid_metadata' else 1)
+                for fmt in ('pdf','csv','json'):
+                    self.assertEqual(self.client.get(ident+'/export.'+fmt).status_code,409)
+                self.assertEqual(self.client.get(ident+'/original').content,body)
+                self.assertEqual(self.client.get(ident+'/integrity').json()['status'],'verified')
+
 class Migration(unittest.TestCase):
     def test_v1_schema_retains_existing_records_after_upgrade(self):
         import sqlite3,asyncio

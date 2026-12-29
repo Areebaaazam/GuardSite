@@ -66,6 +66,16 @@ def run():
                 assert retained['evidence_integrity']['status']=='media_purged'
                 assert retained['human_reviews'][0]['note'].startswith('Browser acceptance:')
                 assert not (Path(temp)/'media'/retained['id']).exists()
+                # An actual invalid MP4 with an ftyp header enters the decoder;
+                # the operator sees explicit failure and no completed report.
+                malformed=Path(temp)/'unplayable.mp4'
+                malformed.write_bytes(b'\x00\x00\x00\x18ftypmp42'+bytes(256))
+                p.locator('#topNew').click()
+                p.locator('#upForm input[type=file]').set_input_files(str(malformed))
+                p.locator('#upForm button[type=submit]').click()
+                p.get_by_text('Video could not be opened. Re-upload a playable MP4.',exact=True).wait_for(timeout=20000)
+                p.get_by_text('Inspection failed. No findings or report were produced. Re-upload a valid source to retry.',exact=True).wait_for()
+                assert not p.get_by_role('link',name='JSON',exact=True).count()
                 assert not errors,errors
                 p.set_viewport_size({'width':390,'height':844})
                 assert p.evaluate('document.documentElement.scrollWidth <= innerWidth')
@@ -142,7 +152,7 @@ def run():
                 p.locator('#authGo').wait_for(state='visible')
                 p.wait_for_function("()=>!document.querySelector('#authGo').disabled")
                 b.close()
-            print('PASS Chromium: account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out failure/retry, two-tab clearing, held old response fenced, synthetic late camera acquisition stopped, stale read/write/logout blocked, old cookie revoked.')
+            print('PASS Chromium: unplayable video failed without a report, account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out failure/retry, two-tab clearing, held old response fenced, synthetic late camera acquisition stopped, stale read/write/logout blocked, old cookie revoked.')
         finally:
             proc.terminate();proc.wait(timeout=10)
 if __name__=='__main__':run()
