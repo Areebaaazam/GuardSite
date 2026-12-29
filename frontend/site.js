@@ -130,6 +130,8 @@ function workspace(){
     '<div class="panel"><h2>Create a site first</h2><p class="muted">An inspection inherits the site’s selected mode and internal policies.</p>'+button("Configure a site",'data-page="sites"',"primary")+'</div>');
 }
 function resultView(r){
+ if(r.state==="delete_pending")return title("Inspection removal pending","02 / RETENTION","Private content is hidden while permanent removal is pending. If storage is unavailable, retry when it is accessible.")+
+  '<section class="panel"><div role="alert" class="callout warn">Removal cannot be undone once the server records the request. Previously downloaded copies or backups cannot be erased here.</div>'+button("Retry permanent removal",'data-cmd="deleteRecord"')+'</section>';
  const ready=r.state==="complete"&&!!r.report;
  const legacyIncomplete=ready&&r.vision_report_complete===false;
  const f=ready?(r.report.findings.find(x=>x.id===state.selected)||r.report.findings[0]):null;
@@ -160,6 +162,7 @@ function resultView(r){
  '<p class="meta padtop">Original SHA-256 / '+e(r.sha)+'</p>'+
  (retained&&["complete","failed"].includes(r.state)?'<div class="padtop">'+button("Verify stored evidence",'data-cmd="integrity"')+
  (state.integrity?.id===r.id?'<div role="status" class="callout '+(state.integrity.result.status==="verified"?"":"warn")+'"><b>'+e(state.integrity.result.status==="verified"?"Stored evidence hashes matched":"Evidence needs attention")+'</b><p>'+e(state.integrity.result.scope)+'</p><p>'+e(state.integrity.result.checked_at)+'</p><ul>'+state.integrity.result.files.map(file=>'<li>'+e(file.id==="original"?"Original source":"Frame "+file.id.slice(0,8))+' · '+e(file.status)+'</li>').join("")+'</ul></div>':'<small> Compare actual stored bytes with the recorded SHA-256 digests.</small>')+'</div>':"")+
+ (["complete","failed"].includes(r.state)?'<div class="padtop">'+button("Delete entire inspection record",'data-cmd="deleteRecord"')+'<p class="muted">Removes this inspection’s stored media, report, claim, reviews and content-bearing history. Keeps only an opaque deletion marker. Separate site rules, expected inventory, independent copies and backups are outside this operation.</p></div>':"")+
  (["complete","failed"].includes(r.state)&&r.retention_state!=="purged"?'<div class="padtop">'+button(retained?"Remove stored evidence media":"Retry evidence removal",'data-cmd="purgeMedia"')+'<p class="muted">Removes source and derivatives, but retains the report and review records. Export anything needed before removing evidence.</p></div>':"")+'</section>'+
  '<section class="panel"><div class="subhead"><h2>Findings</h2><span class="tag">'+(ready?r.report.findings.length:0)+' RECORDED</span></div>'+
  (ready?'<div class="findings-scroll">'+(r.report.findings.length?r.report.findings.map(q=>'<article class="finding" aria-selected="'+(q.id===f?.id)+'"><div class="chip-row">'+status(q.status)+(q.severity?'<span class="severity">'+e(q.severity)+'</span>':'')+'</div><h3>'+e(q.label.replaceAll("_"," "))+'</h3><p>'+e(q.final)+'</p>'+button("Show this evidence",'data-finding="'+e(q.id)+'"',"quiet")+'</article>').join(""):empty("No localized findings. This does not show that the area is safe."))+'</div>':empty(r.state==="failed"?"Inspection failed. No findings or report were produced. Correct the error above and re-upload to retry.":"Findings appear when processing completes."))+'</section></div>'+
@@ -258,6 +261,25 @@ document.addEventListener("click",async ev=>{
       if(epoch===viewEpoch&&state.user===user&&state.inspection?.id===id){await openRun(id);await refresh();notice("Evidence media removed.");}
     } catch(error) {
       if(epoch===viewEpoch&&state.user===user&&state.inspection?.id===id)await openRun(id);
+      throw error;
+    }
+  }
+  if(cmd==="deleteRecord"){
+    const id=state.inspection?.id,user=state.user;
+    if(window.prompt("Permanently delete this inspection, its stored media, report, claim, reviews and content-bearing history? This cannot be undone; separate site records, copies and backups remain. Type DELETE INSPECTION to confirm.")!=="DELETE INSPECTION")return;
+    // Hide the previously rendered private data before starting the operation.
+    stopTracking();state.inspection={id,state:"delete_pending"};state.selected=null;state.frame=null;state.integrity=null;state.draw=false;state.zonePoints=[];
+    if(evaluationURL){URL.revokeObjectURL(evaluationURL);evaluationURL=null;}
+    state.runs=state.runs.filter(r=>r.id!==id);render();
+    try {
+      await api("/inspections/"+id,{method:"DELETE",body:{confirm:"DELETE_INSPECTION"}});
+      if(epoch===viewEpoch&&state.user===user&&state.inspection?.id===id){
+        state.inspection=null;await refresh();go("overview");notice("Inspection record deleted.");
+      }
+    } catch(error) {
+      if(epoch===viewEpoch&&state.user===user&&state.inspection?.id===id){
+        try{await openRun(id);await refresh();}catch{/* Keep private content hidden when state cannot be verified. */}
+      }
       throw error;
     }
   }

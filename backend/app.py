@@ -44,6 +44,7 @@ def db():
     conn=sqlite3.connect(DATA/"workspace.sqlite3",timeout=15)
     conn.row_factory=sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA secure_delete=ON")
     try:
         with conn: yield conn
     finally: conn.close()
@@ -86,14 +87,19 @@ async def lifespan(app):
                 c.execute("ALTER TABLE inspection ADD COLUMN retention_state TEXT NOT NULL DEFAULT 'retained'")
             if "purged_at" not in columns:
                 c.execute("ALTER TABLE inspection ADD COLUMN purged_at TEXT")
-            c.execute("PRAGMA user_version=2")
+            if "delete_requested_at" not in columns:
+                c.execute("ALTER TABLE inspection ADD COLUMN delete_requested_at TEXT")
+            c.execute("PRAGMA user_version=3")
             c.execute("DELETE FROM session WHERE expires<=?", (int(time.time()),))
             c.execute("UPDATE inspection SET state='failed', error='Worker was interrupted. Re-upload to retry.' WHERE state IN ('queued','running')")
-            pending=[(r["org"],r["id"]) for r in c.execute("SELECT org,id FROM inspection WHERE retention_state='purge_pending' AND state IN ('complete','failed')")]
+            pending=[(r["org"],r["id"]) for r in c.execute("SELECT org,id FROM inspection WHERE retention_state='purge_pending' AND delete_requested_at IS NULL AND state IN ('complete','failed')")]
+            pending_records=[(r["org"],r["id"]) for r in c.execute("SELECT org,id FROM inspection WHERE delete_requested_at IS NOT NULL AND state IN ('complete','failed')")]
         # A persisted request records explicit operator approval. A crash between
         # filesystem removal and database completion is recoverable and fail-closed.
         for org,ident in pending:
             finish_media_purge(org,ident)
+        for org,ident in pending_records:
+            finish_record_delete(org,ident)
         # Hold the lock until every accepted job has finished on orderly
         # shutdown. A hard process kill releases it and the next startup
         # marks genuinely interrupted work failed.
@@ -384,7 +390,7 @@ def create_inspection(org,profile,ident,p,filename,mime,sha,source,zone,demo,cla
             raise HTTPException(429,"Wait for an active inspection to finish first.")
         if c.execute("SELECT count(*) FROM inspection WHERE state IN ('queued','running')").fetchone()[0]>=MAX_ACTIVE_INSPECTIONS:
             raise HTTPException(429,"The inspection engine is busy. Try again shortly.")
-        dup=c.execute("SELECT id FROM inspection WHERE org=? AND demo=? AND sha=? ORDER BY created LIMIT 1",(org,int(demo),sha)).fetchone()
+        dup=c.execute("SELECT id FROM inspection WHERE org=? AND demo=? AND sha=? AND delete_requested_at IS NULL ORDER BY created LIMIT 1",(org,int(demo),sha)).fetchone()
         snapshot={**profile,"source":source,"zone":zone}
         c.execute("""INSERT INTO inspection(id,org,site,profile,zone,source,created,filename,mime,sha,demo,duplicate_of,state,claim)
                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -452,12 +458,19 @@ def demo(request:Request,mode:str="warehouse"):
         shutil.rmtree(d)
         raise
 
-def ins_get(c,org,id):
+def ins_get(c,org,id,allow_deleting=False):
     row=c.execute("SELECT * FROM inspection WHERE id=? AND org=?",(id,org)).fetchone()
     if not row:raise HTTPException(404,"Inspection not found.")
+    if row["delete_requested_at"] and not allow_deleting:
+        raise HTTPException(410,"Inspection record is pending permanent removal.")
     return row
 
 def ins_view(r,full=False):
+    if r["delete_requested_at"]:
+        # Keep only a retryable identifier, not the private content.
+        return {"id":r["id"],"filename":"Inspection deletion pending",
+                "state":"delete_pending","demo":bool(r["demo"]),"created":r["delete_requested_at"],
+                "totals":{},"vision_report_complete":None}
     std= {k:r[k] for k in ("id","site","source","zone","created","filename","mime","sha","duplicate_of","state","idx","message","error","retention_state","purged_at")}
     std["demo"]=bool(r["demo"])
     if full:
@@ -480,7 +493,7 @@ def inspections(request:Request,demo:bool=False):
 @app.get("/api/inspections/{ident}")
 def inspection(ident:str,request:Request):
     org=account(request)["org"]
-    with db() as c:return ins_view(ins_get(c,org,ident),True)
+    with db() as c:return ins_view(ins_get(c,org,ident,allow_deleting=True),True)
 
 def source_leaf(mime):
     return {"image/jpeg":"original.jpg","image/png":"original.png","video/mp4":"original.mp4"}[mime]
@@ -533,15 +546,11 @@ def media_access(r):
     if r["retention_state"]!="retained":
         raise HTTPException(410,"Evidence media was removed or is pending removal.")
 
-def finish_media_purge(org,ident):
-    # IDs are generated locally, but still validate before any filesystem action.
+def remove_evidence_directory(ident):
+    # IDs are generated locally, but validate before filesystem actions.
     if not re.fullmatch(r"[0-9a-f]{32}",ident):
         log.error("Invalid persisted inspection identifier; media removal refused.")
         return False
-    with db() as c:
-        row=ins_get(c,org,ident)
-        if row["retention_state"]=="purged":return True
-        if row["retention_state"]!="purge_pending" or row["state"] not in ("complete","failed"):return False
     directory=folder(ident)
     try:
         if directory.is_symlink() or directory.parent.is_symlink():
@@ -556,6 +565,14 @@ def finish_media_purge(org,ident):
     except OSError:
         log.exception("Media removal remains pending for inspection %s",ident)
         return False
+    return True
+
+def finish_media_purge(org,ident):
+    with db() as c:
+        row=ins_get(c,org,ident)
+        if row["retention_state"]=="purged":return True
+        if row["retention_state"]!="purge_pending" or row["state"] not in ("complete","failed"):return False
+    if not remove_evidence_directory(ident):return False
     with db() as c:
         result=c.execute("UPDATE inspection SET retention_state='purged',purged_at=? WHERE org=? AND id=? AND retention_state='purge_pending'",(stamp(),org,ident))
         if result.rowcount:
@@ -583,6 +600,54 @@ def purge_media(ident:str,body:MediaPurge,request:Request):
     with db() as c:
         row=ins_get(c,org,ident)
         return {"retention_state":row["retention_state"],"purged_at":row["purged_at"]}
+
+class RecordDelete(BaseModel):
+    confirm:Literal["DELETE_INSPECTION"]
+
+def deleted_record(c,org,ident):
+    return c.execute("SELECT stamp FROM audit WHERE org=? AND subject=? AND action='inspection_record_deleted'",(org,ident)).fetchone()
+
+def finish_record_delete(org,ident):
+    with db() as c:
+        row=c.execute("SELECT delete_requested_at,state FROM inspection WHERE org=? AND id=?",(org,ident)).fetchone()
+        if not row:return bool(deleted_record(c,org,ident))
+        if not row["delete_requested_at"] or row["state"] not in ("complete","failed"):return False
+    if not remove_evidence_directory(ident):return False
+    # Once approved, complete the logical data removal atomically. Preserve only
+    # the opaque ID/time/action marker for idempotent retries, never old payloads.
+    try:
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row=c.execute("SELECT delete_requested_at FROM inspection WHERE org=? AND id=?",(org,ident)).fetchone()
+            if not row:return bool(deleted_record(c,org,ident))
+            if not row["delete_requested_at"]:return False
+            c.execute("DELETE FROM incident WHERE org=? AND inspection_id=?",(org,ident))
+            c.execute("UPDATE inspection SET duplicate_of=NULL WHERE org=? AND duplicate_of=?",(org,ident))
+            c.execute("DELETE FROM audit WHERE org=? AND subject=?",(org,ident))
+            c.execute("DELETE FROM inspection WHERE org=? AND id=?",(org,ident))
+            audit(c,org,"inspection_record_deleted",ident)
+            return True
+    except sqlite3.Error:
+        log.exception("Inspection record removal remains pending")
+        return False
+
+@app.delete("/api/inspections/{ident}")
+def delete_inspection(ident:str,body:RecordDelete,request:Request):
+    org=account(request)["org"]
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row=c.execute("SELECT state,delete_requested_at FROM inspection WHERE org=? AND id=?",(org,ident)).fetchone()
+        if not row:
+            if deleted_record(c,org,ident):return {"status":"deleted"}
+            raise HTTPException(404,"Inspection not found.")
+        if row["state"] not in ("complete","failed"):
+            raise HTTPException(409,"Wait for processing to finish before deleting the inspection.")
+        if not row["delete_requested_at"]:
+            c.execute("UPDATE inspection SET delete_requested_at=? WHERE org=? AND id=?",(stamp(),org,ident))
+            audit(c,org,"inspection_record_delete_requested",ident)
+    if not finish_record_delete(org,ident):
+        raise HTTPException(503,"Inspection removal is pending. Record access is blocked; retry after storage is available.")
+    return {"status":"deleted"}
 
 @app.get("/api/inspections/{ident}/original")
 def original(ident:str,request:Request):
@@ -637,6 +702,8 @@ async def ws(socket:WebSocket,ident:str):
             if data["state"] in ("complete","failed"):
                 await socket.close();return
             await asyncio.sleep(.6)
+    except HTTPException:
+        await socket.close(code=1008)
     except RuntimeError:return
 
 class Review(BaseModel):
@@ -650,6 +717,7 @@ def review(ident:str,finding:str,body:Review,request:Request):
     if body.status not in ("open","reviewed","resolved") or not body.note.strip():
         raise HTTPException(422,"Provide a review note and a valid status.")
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
         row=ins_get(c,org,ident)
         if row["demo"]:raise HTTPException(409,"Demo reviews cannot write to the real incident log.")
         result=json.loads(row["report"] or "{}")
@@ -664,7 +732,7 @@ def review(ident:str,finding:str,body:Review,request:Request):
 def incidents(request:Request):
     org=account(request)["org"]
     with db() as c:
-        data=[dict(x) for x in c.execute("SELECT id,inspection_id,finding,status,note,assignee,updated FROM incident WHERE org=? ORDER BY updated DESC LIMIT 100",(org,))]
+        data=[dict(x) for x in c.execute("SELECT id,inspection_id,finding,status,note,assignee,updated FROM incident WHERE org=? AND inspection_id IN (SELECT id FROM inspection WHERE delete_requested_at IS NULL) ORDER BY updated DESC LIMIT 100",(org,))]
     return data
 
 @app.get("/api/inspections/{ident}/history")

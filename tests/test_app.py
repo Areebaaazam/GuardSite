@@ -259,6 +259,94 @@ class Integration(unittest.TestCase):
         self.assertLessEqual(len(times),12)
 
 
+    def test_full_record_delete_removes_owned_media_notes_and_history_only(self):
+        from unittest.mock import patch
+        import numpy as np
+        cv=vision.cv()
+        image=cv.imdecode(np.frombuffer(self.png,np.uint8),cv.IMREAD_COLOR)
+        image[0,0]=[17,23,41]
+        ok,encoded=cv.imencode(".png",image)
+        self.assertTrue(ok)
+        unique_png=encoded.tobytes()
+        out=self.wait(self.upload(unique_png,note="private fixture note"))
+        base='/api/inspections/'+out['id']; ident=out['id']
+        finding=next(f['id'] for f in out['report']['findings'] if f['label']=='manual_claim')
+        self.assertEqual(self.client.put(base+'/review/'+finding,json={'status':'reviewed','note':'private fixture review'}).status_code,200)
+        other=self.wait(self.upload(unique_png,note="unrelated inspection"))
+        self.assertEqual(other["duplicate_of"],ident)
+        root=svc.folder(ident)
+        token={'confirm':'DELETE_INSPECTION'}
+        anon=TestClient(svc.app,base_url="http://localhost")
+        self.assertEqual(anon.request('DELETE',base,json=token).status_code,401)
+        self.assertEqual(anon.post('/api/auth/register',json={'username':'delete.other','password':'synthetic-test-password'}).status_code,201)
+        self.assertEqual(anon.request('DELETE',base,json=token).status_code,404)
+        self.assertEqual(self.client.request('DELETE',base,json={'confirm':'PURGE_MEDIA'}).status_code,422)
+        self.assertTrue(root.exists())
+        with patch.object(svc.pool,'submit'):
+            active=self.upload().json()['id']
+        self.assertEqual(self.client.request('DELETE','/api/inspections/'+active,json=token).status_code,409)
+        svc.update_job(active,state='failed')
+        self.assertEqual(self.client.request('DELETE',base,json=token).json(),{'status':'deleted'})
+        self.assertFalse(root.exists())
+        self.assertEqual(self.client.get(base).status_code,404)
+        self.assertEqual(self.client.get(base+'/original').status_code,404)
+        self.assertEqual(self.client.get(base+'/export.json').status_code,404)
+        self.assertEqual(self.client.get(base+'/history').status_code,404)
+        self.assertNotIn(ident,[r['id'] for r in self.client.get('/api/inspections').json()])
+        self.assertNotIn('private fixture review',self.client.get('/api/incidents').text)
+        with svc.db() as c:
+            self.assertIsNone(c.execute('SELECT * FROM inspection WHERE id=?',(ident,)).fetchone())
+            self.assertIsNone(c.execute('SELECT * FROM incident WHERE inspection_id=?',(ident,)).fetchone())
+            markers=c.execute('SELECT action,payload FROM audit WHERE subject=?',(ident,)).fetchall()
+            self.assertEqual([tuple(x) for x in markers],[('inspection_record_deleted',None)])
+            self.assertIsNone(c.execute('SELECT duplicate_of FROM inspection WHERE id=?',(other['id'],)).fetchone()[0])
+        self.assertEqual(self.client.get('/api/inspections/'+other['id']+'/original').content,unique_png)
+        self.assertEqual(self.client.request('DELETE',base,json=token).json(),{'status':'deleted'})
+        self.assertEqual(anon.request('DELETE',base,json=token).status_code,404)
+
+    def test_full_record_delete_pending_is_redacted_and_restart_completes(self):
+        from unittest.mock import patch
+        out=self.wait(self.upload(note="sensitive synthetic claim"))
+        base='/api/inspections/'+out['id']; ident=out['id']
+        finding=next(f['id'] for f in out['report']['findings'] if f['label']=='manual_claim')
+        self.assertEqual(self.client.put(base+'/review/'+finding,json={'status':'reviewed','note':'sensitive review'}).status_code,200)
+        other=self.wait(self.upload(note="unrelated source"))
+        token={'confirm':'DELETE_INSPECTION'}
+        with patch.object(svc.shutil,'rmtree',side_effect=PermissionError('simulated locked file')):
+            result=self.client.request('DELETE',base,json=token)
+        self.assertEqual(result.status_code,503,result.text)
+        self.assertTrue(svc.folder(ident).exists())
+        state=self.client.get(base).json()
+        self.assertEqual(state['state'],'delete_pending')
+        self.assertNotIn('report',state)
+        self.assertNotIn('sha',state)
+        self.assertNotIn('claim',state)
+        self.assertNotIn('source',state)
+        summary=next(r for r in self.client.get('/api/inspections').json() if r['id']==ident)
+        self.assertEqual(summary,state)
+        self.assertNotIn('sensitive review',self.client.get('/api/incidents').text)
+        for suffix in ('original','history','integrity','inventory','export.json','export.pdf','export.csv','frames/'+out['frames'][0]['id']):
+            self.assertEqual(self.client.get(base+'/'+suffix).status_code,410,suffix)
+        self.assertEqual(self.client.put(base+'/review/'+finding,json={'status':'reviewed','note':'new note'}).status_code,410)
+        self.assertEqual(self.client.post(base+'/evaluate',json={'frames':[{'frame_id':out['frames'][0]['id'],'objects':[]}]}).status_code,410)
+        self.assertEqual(self.client.request('DELETE',base+'/media',json={'confirm':'PURGE_MEDIA'}).status_code,410)
+        # Simulate successful media removal followed by a DB error. The SQL
+        # transaction must roll back, retaining the pending state for restart.
+        with svc.db() as c:
+            c.execute("CREATE TRIGGER deny_record_delete BEFORE DELETE ON inspection WHEN old.id='"+ident+"' BEGIN SELECT raise(ABORT,'test failure'); END")
+        self.assertEqual(self.client.request('DELETE',base,json=token).status_code,503)
+        self.assertFalse(svc.folder(ident).exists())
+        self.assertEqual(self.client.get(base).json()['state'],'delete_pending')
+        with svc.db() as c:
+            self.assertIsNotNone(c.execute("SELECT * FROM incident WHERE inspection_id=?",(ident,)).fetchone())
+            c.execute("DROP TRIGGER deny_record_delete")
+        self.client.__exit__(None,None,None)
+        self.client.__enter__()
+        self.assertEqual(self.client.get(base).status_code,404)
+        self.assertFalse(svc.folder(ident).exists())
+        self.assertEqual(self.client.get('/api/inspections/'+other['id']+'/original').content,self.png)
+        self.assertEqual(self.client.request('DELETE',base,json=token).json(),{'status':'deleted'})
+
     def test_detector_failure_blocks_report_and_derived_decisions(self):
         from unittest.mock import patch
         # Actual OpenCV QR still decodes the fixture, but the separately
@@ -356,7 +444,7 @@ class Migration(unittest.TestCase):
             svc.DATA=Path(directory)
             try:
                 # Construct an original v1 schema, then use the real new lifecycle.
-                v1=(svc.ROOT/'backend/schema.sql').read_text().replace(", retention_state TEXT NOT NULL DEFAULT 'retained', purged_at TEXT","").replace("user_version=2","user_version=1")
+                v1=(svc.ROOT/'backend/schema.sql').read_text().replace(", retention_state TEXT NOT NULL DEFAULT 'retained', purged_at TEXT, delete_requested_at TEXT","").replace("user_version=3","user_version=1")
                 with sqlite3.connect(svc.DATA/'workspace.sqlite3') as c:
                     c.executescript(v1)
                     c.execute("INSERT INTO site VALUES(?,?,?,?,?,?)",('oldsite','oldorg','Existing site','warehouse','[]','2026-12-01'))
@@ -369,7 +457,8 @@ class Migration(unittest.TestCase):
                     self.assertEqual(row['filename'],'existing.png')
                     self.assertEqual(row['retention_state'],'retained')
                     self.assertIsNone(row['purged_at'])
-                    self.assertEqual(c.execute('PRAGMA user_version').fetchone()[0],2)
+                    self.assertIsNone(row['delete_requested_at'])
+                    self.assertEqual(c.execute('PRAGMA user_version').fetchone()[0],3)
             finally:
                 svc.DATA=prior
 

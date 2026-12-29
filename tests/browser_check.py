@@ -147,12 +147,44 @@ def run():
                 old_context=b.new_context()
                 old_context.add_cookies([{'name':'sg_session','value':former_cookie,'url':base}])
                 assert old_context.request.get(base+'/api/auth/me').status==401
+                # Exercise full record deletion on a separate real upload.
+                p.locator('nav [data-page=sites]').click()
+                p.locator('#siteForm [name=name]').fill('Second workspace retention QA')
+                p.locator('#siteForm button[type=submit]').click()
+                p.get_by_text('Site created.',exact=True).wait_for()
+                p.locator('#topNew').click()
+                p.locator('#upForm input[type=file]').set_input_files(str(png))
+                p.locator('#upForm [name=type]').select_option('manual')
+                p.locator('[name=note]').fill('Disposable private claim')
+                p.locator('#upForm button[type=submit]').click()
+                p.get_by_text('manual claim',exact=True).wait_for(timeout=20000)
+                p.get_by_role('button',name='Show this evidence',exact=True).last.click()
+                p.locator('#reviewForm [name=note]').fill('Disposable private review')
+                p.locator('#reviewForm button[type=submit]').click()
+                p.get_by_text('Review saved.',exact=True).wait_for()
+                rid=p.evaluate("state.inspection.id")
+                p.once('dialog',lambda dialog:dialog.dismiss())
+                p.get_by_role('button',name='Delete entire inspection record',exact=True).click()
+                assert p.request.get(base+'/api/inspections/'+rid).status==200
+                p.once('dialog',lambda dialog:dialog.accept('DELETE INSPECTION'))
+                p.get_by_role('button',name='Delete entire inspection record',exact=True).click()
+                p.get_by_text('Inspection record deleted.',exact=True).wait_for()
+                assert p.request.get(base+'/api/inspections/'+rid).status==404
+                assert p.request.get(base+'/api/inspections/'+rid+'/export.json').status==404
+                assert not (Path(temp)/'media'/rid).exists()
+                assert 'Disposable private claim' not in p.locator('#main').inner_html()
+                assert 'Disposable private review' not in p.request.get(base+'/api/incidents').text()
+                assert not p.request.get(base+'/api/inspections').json()
+                import sqlite3
+                with sqlite3.connect(Path(temp)/'workspace.sqlite3') as db:
+                    assert db.execute('SELECT action,payload FROM audit WHERE subject=?',(rid,)).fetchall()==[('inspection_record_deleted',None)]
+                    assert db.execute('SELECT id FROM inspection WHERE id=?',(payload['id'],)).fetchone()
                 assert not errors,errors
                 p.locator('#logout').click()
                 p.locator('#authGo').wait_for(state='visible')
                 p.wait_for_function("()=>!document.querySelector('#authGo').disabled")
                 b.close()
-            print('PASS Chromium: unplayable video failed without a report, account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out failure/retry, two-tab clearing, held old response fenced, synthetic late camera acquisition stopped, stale read/write/logout blocked, old cookie revoked.')
+            print('PASS Chromium: unplayable video failed without a report, account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out failure/retry, two-tab clearing, held old response fenced, synthetic late camera acquisition stopped, stale read/write/logout blocked, old cookie revoked; separate full record deletion cancelled then explicitly typed and confirmed, source/report/review removed, minimal deletion marker verified.')
         finally:
             proc.terminate();proc.wait(timeout=10)
 def run_detector_failure():

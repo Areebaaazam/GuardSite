@@ -82,7 +82,13 @@ Sign out before a different operator uses the same browser profile. The workspac
 
 For completed or failed inspections, choose **Remove stored evidence media**. A second confirmation is required. This removes the original file and decoded frame files from local storage, not the inspection report, review notes, QR payloads, timestamps, or audit history. Export anything you still need before removal. Evidence access is blocked as soon as the request is durably recorded; unsuccessful removals remain pending and can be retried from the same inspection. Startup automatically retries a previously approved pending removal, without removing unrelated retained files. JSON exports disclose the removal state and preserve review information; ordinary PDF/CSV evidence exports are unavailable.
 
-No automatic retention expiry is enabled. This is ordinary filesystem removal, not forensic secure erasure: previously downloaded files, OS backups and open files are outside this operation. The retained SQLite report may still contain personal or business data. Pilot agreements must define who may remove evidence, retention periods, backups, access and deletion of report records before customer deployment.
+### Separate full-inspection removal
+
+If the report itself must be removed, choose **Delete entire inspection record** on a finished or failed inspection and type `DELETE INSPECTION` to confirm. This is distinct from the media-only button. The owner’s approved request is persisted before deletion; pending records expose only a retryable identifier and state, not their report, source, claims, reviews, or evidence files. The review queue, exports, evaluation and inventory views cannot retrieve pending content. On restart, previously approved unfinished requests are retried under the workspace lock.
+
+After successful logical removal, the stored files, inspection row, report, notes, incident review rows and content-bearing inspection audit history are removed. Only an opaque inspection ID, deletion action, owning workspace and timestamp are retained in the audit table for safe retries; no report payload is retained in that marker. Duplicate references in other inspections are cleared without deleting those inspections. Existing installations are migrated additively to schema v3.
+
+No automatic retention expiry is enabled. Neither removal operation is forensic secure erasure: previously downloaded files, copies, OS backups, database WAL/storage remnants, already-open external evidence tabs and existing in-flight responses are outside its guarantee. Separate site rules and expected inventory are not deleted by this action. Private data copied into other records may remain there. Customer pilot policies must define authority, legal holds, deletion requests, backup handling and retention before deployment.
 
 ### Settings and deployment boundary
 
