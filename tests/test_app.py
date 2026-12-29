@@ -259,6 +259,58 @@ class Integration(unittest.TestCase):
         self.assertLessEqual(len(times),12)
 
 
+    def test_review_acknowledgement_and_revision_prevent_stale_decisions(self):
+        # Two independently authenticated browsers in the same workspace.
+        peer=TestClient(svc.app,base_url="http://localhost")
+        self.assertEqual(peer.post('/api/auth/login',json={'username':'test.operator','password':'synthetic-test-password'}).status_code,200)
+        out=self.wait(self.upload(note="Synthetic operator concern"))
+        ident=out["id"];base='/api/inspections/'+ident
+        finding=next(f['id'] for f in out['report']['findings'] if f['label']=='manual_claim')
+        review=base+'/review/'+finding
+        created=self.client.put(review,json={'status':'open','note':'Awaiting human check','revision':0})
+        self.assertEqual(created.status_code,200,created.text)
+        self.assertEqual(created.json()['review']['revision'],1)
+        previous=peer.get(base).json()['human_reviews'][0]
+        self.assertEqual(previous['status'],'open')
+        self.assertEqual(previous['revision'],1)
+        ack=self.client.put(review,json={'status':'acknowledged','note':'Operator acknowledged; not yet resolved','revision':1})
+        self.assertEqual(ack.status_code,200,ack.text)
+        self.assertEqual(ack.json()['review']['revision'],2)
+        stale=peer.put(review,json={'status':'resolved','note':'Stale decision','revision':previous['revision']})
+        self.assertEqual(stale.status_code,409,stale.text)
+        self.assertIn('Reload the saved review',stale.json()['detail'])
+        # Missing revision on a legacy client cannot overwrite a saved review.
+        self.assertEqual(peer.put(review,json={'status':'resolved','note':'Legacy stale decision'}).status_code,409)
+        saved=peer.get(base).json()['human_reviews'][0]
+        self.assertEqual(saved['status'],'acknowledged')
+        self.assertEqual(saved['revision'],2)
+        self.assertEqual(saved['note'],'Operator acknowledged; not yet resolved')
+        queue=next(i for i in peer.get('/api/incidents').json() if i['inspection_id']==ident)
+        self.assertEqual(queue['finding'],finding)
+        self.assertEqual(queue['finding_label'],'manual_claim')
+        self.assertEqual(queue['revision'],2)
+        # Actual concurrent writes against the same latest revision allow
+        # exactly one update, independent of which worker acquires the lock.
+        from concurrent.futures import ThreadPoolExecutor
+        requests=[(self.client,'reviewed','Concurrent decision A'),(peer,'acknowledged','Concurrent decision B')]
+        def submit(entry):
+            client,status,note=entry
+            return client.put(review,json={'status':status,'note':note,'revision':saved['revision']})
+        with ThreadPoolExecutor(max_workers=2) as workers:responses=list(workers.map(submit,requests))
+        self.assertEqual(sorted(r.status_code for r in responses),[200,409])
+        winner=next(r.json()['review'] for r in responses if r.status_code==200)
+        self.assertEqual(winner['revision'],3)
+        self.assertEqual(peer.get(base).json()['human_reviews'][0]['note'],winner['note'])
+        # Only an operator who reads the latest record can update it again.
+        resolution=peer.put(review,json={'status':'resolved','note':'Operator recorded review resolution; not a certification','revision':winner['revision']})
+        self.assertEqual(resolution.status_code,200,resolution.text)
+        self.assertEqual(resolution.json()['review']['revision'],4)
+        history=[x['detail'] for x in self.client.get(base+'/history').json() if x['action']=='finding_reviewed']
+        self.assertEqual([(x['status'],x['previous_revision'],x['revision']) for x in history],[('open',0,1),('acknowledged',1,2),(winner['status'],2,3),('resolved',3,4)])
+        report=self.client.get(base+'/export.json').json()
+        self.assertEqual(report['human_reviews'][0]['revision'],4)
+        self.assertIn('human_review_revision',self.client.get(base+'/export.csv').text)
+
     def test_download_serves_only_verified_snapshot_even_if_path_changes(self):
         from unittest.mock import patch
         # Use a lossless synthetic image above the in-memory spool threshold.
@@ -544,11 +596,12 @@ class Migration(unittest.TestCase):
             svc.DATA=Path(directory)
             try:
                 # Construct an original v1 schema, then use the real new lifecycle.
-                v1=(svc.ROOT/'backend/schema.sql').read_text().replace(", retention_state TEXT NOT NULL DEFAULT 'retained', purged_at TEXT, delete_requested_at TEXT","").replace("user_version=3","user_version=1")
+                v1=(svc.ROOT/'backend/schema.sql').read_text().replace(", retention_state TEXT NOT NULL DEFAULT 'retained', purged_at TEXT, delete_requested_at TEXT","").replace(", revision INTEGER NOT NULL DEFAULT 1","").replace("user_version=4","user_version=1")
                 with sqlite3.connect(svc.DATA/'workspace.sqlite3') as c:
                     c.executescript(v1)
                     c.execute("INSERT INTO site VALUES(?,?,?,?,?,?)",('oldsite','oldorg','Existing site','warehouse','[]','2026-12-01'))
                     c.execute("INSERT INTO inspection(id,org,site,profile,zone,source,created,filename,mime,sha,state) VALUES(?,?,?,?,?,?,?,?,?,?,?)",('a'*32,'oldorg','oldsite','{}','zone','source','2026-12-01','existing.png','image/png','0'*64,'complete'))
+                    c.execute("INSERT INTO incident(id,org,inspection_id,finding,status,note,assignee,updated) VALUES(?,?,?,?,?,?,?,?)",('old-review','oldorg','a'*32,'finding-old','reviewed','Preserve prior review','old reviewer','2026-12-01T00:00:00+00:00'))
                 async def migrate():
                     async with svc.lifespan(svc.app):pass
                 asyncio.run(migrate())
@@ -558,7 +611,9 @@ class Migration(unittest.TestCase):
                     self.assertEqual(row['retention_state'],'retained')
                     self.assertIsNone(row['purged_at'])
                     self.assertIsNone(row['delete_requested_at'])
-                    self.assertEqual(c.execute('PRAGMA user_version').fetchone()[0],3)
+                    legacy_review=c.execute("SELECT status,note,assignee,revision FROM incident WHERE id='old-review'").fetchone()
+                    self.assertEqual(tuple(legacy_review),('reviewed','Preserve prior review','old reviewer',1))
+                    self.assertEqual(c.execute('PRAGMA user_version').fetchone()[0],4)
             finally:
                 svc.DATA=prior
 

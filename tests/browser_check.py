@@ -45,6 +45,37 @@ def run():
                 assert p.locator('#reviewForm [name=status]').input_value()=='reviewed'
                 p.locator('#reviewForm button[type=submit]').click()
                 p.get_by_text('Review saved.',exact=True).wait_for()
+                p.wait_for_function("()=>document.querySelector('#reviewForm [name=revision]').value==='1'")
+                finding_id=p.locator('#reviewForm').get_attribute('data-id')
+                # A second actual browser tab opens the exact saved finding
+                # from its queue. It must see the persisted decision and note.
+                reviewer=context.new_page();reviewer.on('pageerror',lambda error:errors.append(str(error)))
+                reviewer.goto(base);reviewer.locator('#app').wait_for(state='visible')
+                reviewer.locator('nav [data-page=incidents]').click()
+                reviewer.locator('[data-review-finding="'+finding_id+'"]').click()
+                reviewer.locator('#reviewForm').wait_for()
+                assert reviewer.locator('#reviewForm').get_attribute('data-id')==finding_id
+                assert reviewer.locator('#reviewForm [name=note]').input_value()==note
+                assert reviewer.locator('#reviewForm [name=status]').input_value()=='reviewed'
+                assert reviewer.locator('#reviewForm [name=revision]').input_value()=='1'
+                p.locator('#reviewForm [name=status]').select_option('acknowledged')
+                ack_note='Browser acceptance: operator acknowledged, no clearance.'
+                p.locator('#reviewForm [name=note]').fill(ack_note)
+                p.locator('#reviewForm button[type=submit]').click()
+                p.wait_for_function("()=>document.querySelector('#reviewForm [name=revision]').value==='2'")
+                reviewer.locator('#reviewForm [name=status]').select_option('resolved')
+                stale_note='Stale browser draft must not overwrite acknowledgement'
+                reviewer.locator('#reviewForm [name=note]').fill(stale_note)
+                reviewer.locator('#reviewForm button[type=submit]').click()
+                reviewer.get_by_text('The saved review changed. Reload the saved review before submitting another decision.',exact=True).wait_for()
+                assert reviewer.locator('#reviewForm [name=note]').input_value()==stale_note
+                assert reviewer.locator('#reviewForm [name=revision]').input_value()=='1'
+                reviewer.once('dialog',lambda dialog:dialog.accept())
+                reviewer.get_by_role('button',name='Reload saved review',exact=True).click()
+                reviewer.wait_for_function("()=>document.querySelector('#reviewForm [name=revision]').value==='2'")
+                assert reviewer.locator('#reviewForm [name=status]').input_value()=='acknowledged'
+                assert reviewer.locator('#reviewForm [name=note]').input_value()==ack_note
+                reviewer.close()
                 with p.expect_download() as download:
                     p.get_by_role('link',name='JSON',exact=True).click()
                 import json
@@ -57,7 +88,9 @@ def run():
                 assert part.body()==png.read_bytes()[:64]
                 assert part.headers['content-range'].startswith('bytes 0-63/')
 
-                assert payload['human_reviews'][0]['note'].startswith('Browser acceptance:')
+                assert payload['human_reviews'][0]['note']==ack_note
+                assert payload['human_reviews'][0]['status']=='acknowledged'
+                assert payload['human_reviews'][0]['revision']==2
                 p.once('dialog',lambda dialog:dialog.dismiss())
                 p.get_by_role('button',name='Remove stored evidence media',exact=True).click()
                 assert p.locator('#evidenceBoard img').is_visible()
@@ -191,7 +224,7 @@ def run():
                 p.locator('#authGo').wait_for(state='visible')
                 p.wait_for_function("()=>!document.querySelector('#authGo').disabled")
                 b.close()
-            print('PASS Chromium: unplayable video failed without a report, account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out failure/retry, two-tab clearing, held old response fenced, synthetic late camera acquisition stopped, stale read/write/logout blocked, old cookie revoked; separate full record deletion cancelled then explicitly typed and confirmed, source/report/review removed, minimal deletion marker verified.')
+            print('PASS Chromium: unplayable video failed without a report, account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out failure/retry, two-tab clearing, exact finding reopened, saved review prefilled, stale resolution rejected and latest acknowledgement reloaded, held old response fenced, synthetic late camera acquisition stopped, stale read/write/logout blocked, old cookie revoked; separate full record deletion cancelled then explicitly typed and confirmed, source/report/review removed, minimal deletion marker verified.')
         finally:
             proc.terminate();proc.wait(timeout=10)
 def run_detector_failure():

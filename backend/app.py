@@ -90,7 +90,10 @@ async def lifespan(app):
                 c.execute("ALTER TABLE inspection ADD COLUMN purged_at TEXT")
             if "delete_requested_at" not in columns:
                 c.execute("ALTER TABLE inspection ADD COLUMN delete_requested_at TEXT")
-            c.execute("PRAGMA user_version=3")
+            incident_columns={row["name"] for row in c.execute("PRAGMA table_info(incident)")}
+            if "revision" not in incident_columns:
+                c.execute("ALTER TABLE incident ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+            c.execute("PRAGMA user_version=4")
             c.execute("DELETE FROM session WHERE expires<=?", (int(time.time()),))
             c.execute("UPDATE inspection SET state='failed', error='Worker was interrupted. Re-upload to retry.' WHERE state IN ('queued','running')")
             pending=[(r["org"],r["id"]) for r in c.execute("SELECT org,id FROM inspection WHERE retention_state='purge_pending' AND delete_requested_at IS NULL AND state IN ('complete','failed')")]
@@ -494,7 +497,10 @@ def inspections(request:Request,demo:bool=False):
 @app.get("/api/inspections/{ident}")
 def inspection(ident:str,request:Request):
     org=account(request)["org"]
-    with db() as c:return ins_view(ins_get(c,org,ident,allow_deleting=True),True)
+    with db() as c:
+        result=ins_view(ins_get(c,org,ident,allow_deleting=True),True)
+        if result["state"]!="delete_pending":result["human_reviews"]=review_rows(c,org,ident)
+        return result
 
 def source_leaf(mime):
     return {"image/jpeg":"original.jpg","image/png":"original.png","video/mp4":"original.mp4"}[mime]
@@ -796,14 +802,20 @@ async def ws(socket:WebSocket,ident:str):
     except RuntimeError:return
 
 class Review(BaseModel):
-    status:str
+    status:Literal["open","acknowledged","reviewed","resolved"]
     note:str=Field(min_length=1,max_length=1400)
     assignee:str=Field(default="",max_length=80)
+    # A legacy client that omits revision may create a new review, but cannot
+    # overwrite an existing user's decision without reading its latest version.
+    revision:int=Field(default=0,ge=0,le=2147483646,strict=True)
+
+def review_rows(c,org,ident):
+    return [dict(x) for x in c.execute("SELECT finding,status,note,assignee,updated,revision FROM incident WHERE org=? AND inspection_id=? ORDER BY updated,finding",(org,ident))]
 
 @app.put("/api/inspections/{ident}/review/{finding}")
 def review(ident:str,finding:str,body:Review,request:Request):
     org=account(request)["org"]
-    if body.status not in ("open","reviewed","resolved") or not body.note.strip():
+    if not body.note.strip():
         raise HTTPException(422,"Provide a review note and a valid status.")
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -811,17 +823,33 @@ def review(ident:str,finding:str,body:Review,request:Request):
         if row["demo"]:raise HTTPException(409,"Demo reviews cannot write to the real incident log.")
         result=json.loads(row["report"] or "{}")
         if not any(f["id"]==finding for f in result.get("findings",[])):raise HTTPException(404,"Finding not found.")
-        c.execute("""INSERT INTO incident VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(inspection_id,finding) DO UPDATE SET
-                  status=excluded.status,note=excluded.note,assignee=excluded.assignee,updated=excluded.updated""",
-                  (uid(),org,ident,finding,body.status,body.note.strip(),body.assignee.strip(),stamp()))
-        audit(c,org,"finding_reviewed",ident,{"finding":finding,**body.model_dump()})
-        return {"ok":True}
+        current=c.execute("SELECT revision FROM incident WHERE org=? AND inspection_id=? AND finding=?",(org,ident,finding)).fetchone()
+        previous=current["revision"] if current else 0
+        if body.revision!=previous:
+            raise HTTPException(409,"The saved review changed. Reload the saved review before submitting another decision.")
+        revision=previous+1
+        note=body.note.strip(); assignee=body.assignee.strip(); updated=stamp()
+        c.execute("""INSERT INTO incident(id,org,inspection_id,finding,status,note,assignee,updated,revision)
+                     VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(inspection_id,finding) DO UPDATE SET
+                     status=excluded.status,note=excluded.note,assignee=excluded.assignee,updated=excluded.updated,revision=excluded.revision""",
+                  (uid(),org,ident,finding,body.status,note,assignee,updated,revision))
+        decision={"finding":finding,"status":body.status,"note":note,"assignee":assignee,"updated":updated,"revision":revision}
+        audit(c,org,"finding_reviewed",ident,{**decision,"previous_revision":previous})
+        return {"ok":True,"review":decision}
 
 @app.get("/api/incidents")
 def incidents(request:Request):
     org=account(request)["org"]
     with db() as c:
-        data=[dict(x) for x in c.execute("SELECT id,inspection_id,finding,status,note,assignee,updated FROM incident WHERE org=? AND inspection_id IN (SELECT id FROM inspection WHERE delete_requested_at IS NULL) ORDER BY updated DESC LIMIT 100",(org,))]
+        data=[]
+        rows=c.execute("""SELECT i.id,i.inspection_id,i.finding,i.status,i.note,i.assignee,i.updated,i.revision,r.report
+                          FROM incident i JOIN inspection r ON r.id=i.inspection_id AND r.org=i.org
+                          WHERE i.org=? AND r.delete_requested_at IS NULL ORDER BY i.updated DESC,i.id LIMIT 100""",(org,))
+        for row in rows:
+            entry=dict(row)
+            report=json.loads(entry.pop("report") or "{}")
+            entry["finding_label"]=next((f["label"] for f in report.get("findings",[]) if f["id"]==entry["finding"]),"Historical finding")
+            data.append(entry)
     return data
 
 @app.get("/api/inspections/{ident}/history")
@@ -890,7 +918,7 @@ def export(ident:str,fmt:str,request:Request):
     org=account(request)["org"]
     with db() as c:
         d=ins_view(ins_get(c,org,ident),True)
-        d["human_reviews"]=[dict(x) for x in c.execute("SELECT finding,status,note,assignee,updated FROM incident WHERE org=? AND inspection_id=? ORDER BY updated,finding",(org,ident))]
+        d["human_reviews"]=review_rows(c,org,ident)
     if not d["report"]:raise HTTPException(409,"No completed report to export.")
     d["evidence_integrity"]=evidence_integrity(d)
     d["vision_report_complete"]=report_complete(d["report"])
@@ -902,11 +930,11 @@ def export(ident:str,fmt:str,request:Request):
     header={"Content-Disposition":f'attachment; filename="siteguards-{d["id"][:10]}.{fmt}"'} if fmt in ("json","csv","pdf") else {}
     if fmt=="json":return Response(dump(d),media_type="application/json",headers=header)
     if fmt=="csv":
-        s=io.StringIO();w=csv.writer(s);w.writerow(["id","label","status","severity","initial","final","frame_ids","human_review_status","human_review_note","human_review_assignee","human_review_updated"])
+        s=io.StringIO();w=csv.writer(s);w.writerow(["id","label","status","severity","initial","final","frame_ids","human_review_status","human_review_note","human_review_assignee","human_review_updated","human_review_revision"])
         reviews={r["finding"]:r for r in d["human_reviews"]}
         for f in d["report"]["findings"]:
             review=reviews.get(f["id"],{})
-            w.writerow([csvsafe(f[k]) for k in ("id","label","status","severity","initial","final")]+[csvsafe(" ".join(e["frame_id"] for e in f["evidence"]))]+[csvsafe(review.get(k)) for k in ("status","note","assignee","updated")])
+            w.writerow([csvsafe(f[k]) for k in ("id","label","status","severity","initial","final")]+[csvsafe(" ".join(e["frame_id"] for e in f["evidence"]))]+[csvsafe(review.get(k)) for k in ("status","note","assignee","updated","revision")])
         return Response(s.getvalue(),media_type="text/csv",headers=header)
     if fmt=="pdf":
         from reportlab.platypus import SimpleDocTemplate,Paragraph,Spacer
@@ -925,7 +953,7 @@ def export(ident:str,fmt:str,request:Request):
                  Paragraph(escape("Evidence: "+", ".join(f'{x["frame_id"][:8]} at {x["timestamp"]}s' for x in f["evidence"])),style["BodyText"])])
             if f["id"] in reviews:
                 r=reviews[f["id"]]
-                data.append(Paragraph(escape("Human review: "+r["status"]+" / "+(r["assignee"] or "Unassigned")+" / "+r["updated"]+" / "+r["note"]),style["BodyText"]))
+                data.append(Paragraph(escape("Human review: "+r["status"]+" / revision "+str(r["revision"])+" / "+(r["assignee"] or "Unassigned")+" / "+r["updated"]+" / "+r["note"]),style["BodyText"]))
         if len(d["report"]["findings"])>500:data.append(Paragraph("PDF limited to 500 findings. Complete data is available in JSON and CSV.",style["BodyText"]))
         data.extend([Spacer(1,10),Paragraph(escape("Original SHA-256: "+d["sha"]),style["BodyText"])])
         SimpleDocTemplate(buf,pagesize=A4,title="SiteGuards inspection report").build(data)

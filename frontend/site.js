@@ -129,6 +129,13 @@ function workspace(){
     '<button class="primary" type="submit">Inspect evidence</button></form>':
     '<div class="panel"><h2>Create a site first</h2><p class="muted">An inspection inherits the site’s selected mode and internal policies.</p>'+button("Configure a site",'data-page="sites"',"primary")+'</div>');
 }
+function reviewForm(r,f){
+ const saved=(r.human_reviews||[]).find(q=>q.finding===f.id);
+ const modes=[["open","Open"],["acknowledged","Acknowledged (not resolved)"],["reviewed","Reviewed"],["resolved","Resolution recorded"]];
+ return '<p class="muted">Acknowledgement records a human response to evidence; it does not establish clearance or dispatch. Resolution is an operator-recorded decision, not a safety certification.</p>'+
+ (saved?'<div class="callout" id="savedReview">Saved: '+status(saved.status)+' · Revision '+e(saved.revision)+' · '+e(datetime(saved.updated))+'</div>':'<p class="muted" id="savedReview">No human review saved for this finding.</p>')+
+ '<form id="reviewForm" data-id="'+e(f.id)+'"><input type="hidden" name="revision" value="'+e(saved?.revision||0)+'"><label>Status<select name="status">'+modes.map(([value,label])=>'<option value="'+value+'" '+(value===(saved?.status||"open")?"selected":"")+'>'+e(label)+'</option>').join("")+'</select></label><label>Reviewer alias<input name="assignee" maxlength="80" value="'+e(saved?.assignee||"")+'"></label><label>Evidence and corrective action notes<textarea name="note" required maxlength="1400">'+e(saved?.note||"")+'</textarea></label><div class="actions"><button class="primary" type="submit">Save to review queue</button>'+button("Reload saved review",'data-cmd="reloadReview"')+'</div></form>';
+}
 function resultView(r){
  if(r.state==="delete_pending")return title("Inspection removal pending","02 / RETENTION","Private content is hidden while permanent removal is pending. If storage is unavailable, retry when it is accessible.")+
   '<section class="panel"><div role="alert" class="callout warn">Removal cannot be undone once the server records the request. Previously downloaded copies or backups cannot be erased here.</div>'+button("Retry permanent removal",'data-cmd="deleteRecord"')+'</section>';
@@ -172,15 +179,15 @@ function resultView(r){
  (f?.policy?'<p><b>Internal rule:</b> '+e(f.policy.name+" v"+f.policy.version)+" · "+e(f.policy.reference)+'</p>':'')+
  '<div class="actions">'+(retained&&!legacyIncomplete?["pdf","csv","json"]:["json"]).map(fmt=>'<a class="button" href="/api/inspections/'+e(r.id)+'/export.'+fmt+'">'+fmt.toUpperCase()+'</a>').join("")+'</div>'+
  '<details class="padtop" id="history"><summary>Review history</summary><div class="audit"></div></details></section>'+
- '<section class="panel"><h2>Human review</h2>'+(rev?'<form id="reviewForm" data-id="'+e(f.id)+'"><label>Status<select name="status"><option>open</option><option>reviewed</option><option>resolved</option></select></label><label>Reviewer alias<input name="assignee" maxlength="80"></label><label>Evidence and corrective action notes<textarea name="note" required maxlength="1400"></textarea></label><button class="primary" type="submit">Save to review queue</button></form>':empty(r.demo?"Synthetic findings cannot write to the real incident queue.":"Select a finding to create a review."))+'</section></div>':'');
+ '<section class="panel"><h2>Human review</h2>'+(rev?reviewForm(r,f):empty(r.demo?"Synthetic findings cannot write to the real incident queue.":"Select a finding to create a review."))+'</section></div>':'');
 }
 function sites(){const sel=bysite(state.siteChoice)||state.sites[0];if(sel)state.siteChoice=sel.id;
  return title("Sites & policies","03 / OPERATING CONTEXT","Make site rules explicit. Each inspection records its own policy version and internal reference.")+
  '<div class="grid2"><section class="panel"><h2>Create inspection site</h2><form id="siteForm"><label>Name<input required name="name" maxlength="100" placeholder="North warehouse"></label><label>Mode<select name="mode">'+Object.entries(mode).map(([k,v])=>'<option value="'+k+'">'+e(v)+'</option>').join("")+'</select></label><button class="primary" type="submit">Create site</button></form></section>'+
  '<section class="panel"><h2>Site-specific rules</h2>'+(sel?'<label>Site<select id="siteChoice">'+sitesOptions(state.siteChoice)+'</select></label><form id="ruleForm"><label>Rules JSON (helmet or restricted_zone)<textarea name="rules" rows="7">'+e(JSON.stringify(sel.rules.map(({recorded,version,...x})=>x),null,2))+'</textarea></label><p class="muted">A zone polygon uses normalized [x, y] points. Draw it on an inspected frame, or enter it here. Coordinates are not metres.</p><button class="primary" type="submit">Save rule version</button></form>':empty("Create a site to define rules."))+'</section></div>';
 }
-function incidents(){return title("Review queue","04 / OPERATOR DECISIONS","Only findings a person deliberately saves appear here. No automatic enforcement or disciplinary scoring.")+'<div class="panel" id="reviews">'+empty("Loading review queue…")+'</div>';}
-async function loadReviews(){const box=$("#reviews");try{const rows=await api("/incidents");if(!box?.isConnected)return;box.innerHTML=rows.length?'<div class="table-scroll"><table class="table"><thead><tr><th>Inspection</th><th>Status</th><th>Review note</th><th>Reviewer</th><th>Updated</th></tr></thead><tbody>'+rows.map(i=>'<tr><td>'+button(i.inspection_id.slice(0,8),'data-run="'+e(i.inspection_id)+'"',"textbutton")+'</td><td>'+status(i.status)+'</td><td>'+e(i.note)+'</td><td>'+e(i.assignee||"Unassigned")+'</td><td>'+e(datetime(i.updated))+'</td></tr>').join("")+'</tbody></table></div>':empty("No saved human reviews.");}catch(err){if(box?.isConnected)box.textContent=err.message;}}
+function incidents(){return title("Review queue","04 / OPERATOR DECISIONS","Only findings a person deliberately saves appear here. Acknowledgement is not clearance or dispatch; resolution is an operator decision. No automatic enforcement.")+'<div class="panel" id="reviews">'+empty("Loading review queue…")+'</div>';}
+async function loadReviews(){const box=$("#reviews");try{const rows=await api("/incidents");if(!box?.isConnected)return;box.innerHTML=rows.length?'<div class="table-scroll"><table class="table"><thead><tr><th>Inspection / finding</th><th>Status</th><th>Review note</th><th>Reviewer</th><th>Updated</th><th>Revision</th></tr></thead><tbody>'+rows.map(i=>'<tr><td>'+button(i.inspection_id.slice(0,8)+" · "+i.finding_label.replaceAll("_"," "),'data-run="'+e(i.inspection_id)+'" data-review-finding="'+e(i.finding)+'"',"textbutton")+'</td><td>'+status(i.status)+'</td><td>'+e(i.note)+'</td><td>'+e(i.assignee||"Unassigned")+'</td><td>'+e(datetime(i.updated))+'</td><td>'+e(i.revision)+'</td></tr>').join("")+'</tbody></table></div>':empty("No saved human reviews.");}catch(err){if(box?.isConnected)box.textContent=err.message;}}
 function inventory(){
  return title("Inventory reconciliation","05 / VISIBLE RECORDS","Compare confirmed QR scans with your expected inventory, without calling unobserved items missing.")+
  '<div class="grid2"><section class="panel"><h2>Import expected items</h2>'+(state.sites.length?'<form id="inventoryForm"><label>Site<select name="site_id">'+sitesOptions(state.siteChoice)+'</select></label><label>CSV file<input name="csv" type="file" accept=".csv,text/csv" required></label><p class="muted">Columns: identifier, location, expected. Up to 1,000 rows. Repeated imports update matching identifiers.</p><button class="primary" type="submit">Import CSV</button></form>':empty("Create a site first."))+'</section>'+
@@ -194,7 +201,7 @@ function models(){return title("System & capabilities","07 / RUNTIME STATUS","Th
 async function loadModels(){const el=$("#modelBody");try{const m=await api("/health");if(!el?.isConnected)return;el.innerHTML='<div class="subhead"><h2>Detector registry</h2>'+status(m.local_vision)+'</div>'+
  Object.entries({...m.capabilities.bundled,...m.capabilities.optional}).map(([k,v])=>'<div class="finding"><b>'+e(k.replaceAll("_"," "))+'</b><p>'+e(typeof v==="boolean"?(v?"Configured; validated during run":"Not configured"):v)+'</p></div>').join("")+
  '<p class="muted">Not inferred: '+e(m.capabilities.unsupported.join("; "))+'</p>';}catch(err){if(el?.isConnected)el.textContent=err.message;}}
-async function openRun(id){const epoch=viewEpoch;stopTracking();const result=await api("/inspections/"+id);requireView(epoch);state.inspection=result;state.integrity=null;state.selected=null;state.frame=null;state.draw=false;state.zonePoints=[];go("workspace");}
+async function openRun(id,finding=null){const epoch=viewEpoch;stopTracking();const result=await api("/inspections/"+id);requireView(epoch);state.inspection=result;state.integrity=null;state.selected=result.report?.findings.some(q=>q.id===finding)?finding:null;state.frame=null;state.draw=false;state.zonePoints=[];go("workspace");}
 function track(id){
  stopTracking();
  const epoch=viewEpoch, tracking=trackingEpoch;
@@ -245,10 +252,10 @@ document.addEventListener("click",async ev=>{
  if(!state.user)return;const epoch=viewEpoch;const x=ev.target.closest("button");const cmd=x?.dataset.cmd;
  try{
   if(x?.dataset.page){go(x.dataset.page);return;}
-  if(x?.dataset.run){await openRun(x.dataset.run);return;}
+  if(x?.dataset.run){await openRun(x.dataset.run,x.dataset.reviewFinding||null);return;}
   if(x?.dataset.finding){state.selected=x.dataset.finding;state.frame=null;render();$(".finding[aria-selected=true]")?.scrollIntoView({block:"nearest"});return;}
   if(ev.target.closest("#evidenceBoard")&&state.draw){const b=$("#evidenceBoard").getBoundingClientRect();state.zonePoints.push([(ev.clientX-b.left)/b.width,(ev.clientY-b.top)/b.height].map(v=>Math.round(Math.max(0,Math.min(1,v))*10000)/10000));render();return;}
-  if(ev.target.closest("#history summary")&&!$("#history").open){const box=$("#history .audit");const d=await api("/inspections/"+state.inspection.id+"/history");if(box.isConnected)box.innerHTML=d.map(a=>'<p>'+e(a.action.replaceAll("_"," ")+" · "+datetime(a.stamp)+(a.detail.note?" · "+a.detail.note:""))+'</p>').join("");}
+  if(ev.target.closest("#history summary")&&!$("#history").open){const box=$("#history .audit");const d=await api("/inspections/"+state.inspection.id+"/history");if(box.isConnected)box.innerHTML=d.map(a=>'<p>'+e(a.action.replaceAll("_"," ")+" · "+datetime(a.stamp)+(a.detail.status?" · "+a.detail.status:"")+(a.detail.revision?" · revision "+a.detail.revision:"")+(a.detail.note?" · "+a.detail.note:""))+'</p>').join("");}
   if(!cmd)return;
   if(cmd==="new"){state.inspection=null;go("workspace");}
   if(cmd==="toggleDemo"){state.demo=!state.demo;await refresh();render();}
@@ -282,6 +289,11 @@ document.addEventListener("click",async ev=>{
       }
       throw error;
     }
+  }
+  if(cmd==="reloadReview"){
+    if(!window.confirm("Reload the saved review and discard unsaved changes to this form?"))return;
+    await openRun(state.inspection.id,state.selected);
+    notice("Saved review reloaded.");
   }
   if(cmd==="integrity"){
     const id=state.inspection?.id, user=state.user;x.disabled=true;
@@ -333,7 +345,20 @@ document.addEventListener("submit",async ev=>{
     if(type!=="manual")data.delete("note");
     const r=await api("/inspections",{method:"POST",body:data});state.demo=false;await openRun(r.id);
   }
-  if(form.id==="reviewForm"){await api("/inspections/"+state.inspection.id+"/review/"+form.dataset.id,{method:"PUT",body:Object.fromEntries(data)});notice("Review saved.");form.reset();}
+  if(form.id==="reviewForm"){
+    const ident=state.inspection.id,finding=form.dataset.id;
+    const fields=[...form.querySelectorAll("input,select,textarea,button")];fields.forEach(x=>x.disabled=true);
+    try{
+      const body=Object.fromEntries(data);body.revision=Number(body.revision);
+      const response=await api("/inspections/"+ident+"/review/"+finding,{method:"PUT",body});
+      requireView(epoch);
+      if(state.inspection?.id===ident){
+        state.inspection.human_reviews=[...(state.inspection.human_reviews||[]).filter(q=>q.finding!==finding),response.review];
+        if(form.isConnected)render();
+      }
+      notice("Review saved.");
+    }finally{if(form.isConnected)fields.forEach(x=>x.disabled=false);}
+  }
   if(form.id==="inventoryForm"){
     const file=data.get("csv");if(!file?.size||file.size>500000)throw Error("Pick a CSV under 500 KB.");
     const rows=parseCSV(await file.text());requireView(epoch);if(!form.isConnected)return;const r=await api("/sites/"+data.get("site_id")+"/inventory",{method:"POST",body:rows});notice(r.rows+" inventory records saved.");
