@@ -68,6 +68,10 @@ python -m uvicorn backend.app:app --host 127.0.0.1 --port 8080 --workers 1 --lif
 
 Open [http://127.0.0.1:8080](http://127.0.0.1:8080). Choose **Create a new workspace**, then **Run QR demo**. The local demo runs inference; the public replay does not. Real uploads stay out of demo totals. Webcam capture is manual and only sends a snapshot to the local app on explicit submission. Inventory reconciliation uses visible, matching QR items and an expected-item list, and does not mark obscured items absent.
 
+### Evidence download integrity
+
+Original and frame downloads are made from the same bounded temporary copy whose bytes were checked against the recorded SHA-256 digest, not from a second read of the original path. GuardSite processes up to four concurrent evidence downloads (40 MiB maximum per source or frame; copies above 1 MiB use private temporary storage). It rechecks account authorization and removal state after copying and refuses a mismatched source, unavailable file or unsupported file type. Single HTTP byte ranges are supported for media seeking; multi-range requests are rejected. Temporary copies are closed after sending or abandoning the response. These checks do not protect against a compromised operating system or database, certify provenance, or revoke a response already transmitted.
+
 ### Detector failure and historical reports
 
 A successful decoder run is not enough to publish an inspection: both configured observation passes must finish without a reported detector error. A failed detector stops automatic adjudication even if another detector successfully observed a QR or person. The console marks the inspection failed, retains the original and decoded evidence for integrity checking or owner-directed removal, and requires re-upload after correcting the detector setup. It does not present partial results or export a completed report.

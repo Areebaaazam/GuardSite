@@ -259,6 +259,106 @@ class Integration(unittest.TestCase):
         self.assertLessEqual(len(times),12)
 
 
+    def test_download_serves_only_verified_snapshot_even_if_path_changes(self):
+        from unittest.mock import patch
+        # Use a lossless synthetic image above the in-memory spool threshold.
+        import numpy as np
+        cv=vision.cv(); rng=np.random.default_rng(937)
+        image=rng.integers(0,256,(600,960,3),dtype=np.uint8)
+        fixture=cv.imdecode(np.frombuffer(self.png,np.uint8),cv.IMREAD_COLOR)
+        image[120:457,305:642]=fixture[120:457,305:642]
+        ok,encoded=cv.imencode(".png",image)
+        self.assertTrue(ok)
+        original=encoded.tobytes()
+        self.assertGreater(len(original),1024*1024)
+        out=self.wait(self.upload(original))
+        base='/api/inspections/'+out['id']
+        frames=[('original.png',base+'/original',original)]
+        key=out['frames'][0]['id']
+        root=svc.folder(out['id'])
+        frames.append((key+'.png',base+'/frames/'+key,(root/(key+'.png')).read_bytes()))
+        real_check=svc.check_file
+        replacement=b'SYNTHETIC REPLACEMENT AFTER VERIFICATION'
+        for leaf,url,expected in frames:
+            def swap(path,*args,**kwargs):
+                result=real_check(path,*args,**kwargs)
+                if path.name==leaf and result['status']=='verified':
+                    path.write_bytes(replacement)
+                return result
+            with patch.object(svc,'check_file',side_effect=swap):
+                response=self.client.get(url)
+            self.assertEqual(response.status_code,200,response.text[:100])
+            self.assertEqual(response.content,expected)
+            self.assertNotEqual(response.content,replacement)
+            self.assertEqual(self.client.get(url).status_code,409)
+            (root/leaf).write_bytes(expected)
+        # A removal request recorded during a slow read must block sending the
+        # previously captured bytes if the response has not yet started.
+        def request_removal(path,*args,**kwargs):
+            result=real_check(path,*args,**kwargs)
+            with svc.db() as c:c.execute("UPDATE inspection SET retention_state='purge_pending' WHERE id=?",(out['id'],))
+            return result
+        with patch.object(svc,'check_file',side_effect=request_removal):
+            self.assertEqual(self.client.get(base+'/original').status_code,410)
+        with svc.db() as c:c.execute("UPDATE inspection SET retention_state='retained' WHERE id=?",(out['id'],))
+        self.assertEqual(self.client.get(base+'/original').content,original)
+        if os.name=="posix":
+            # A substituted path with the expected bytes must still be refused
+            # when it links outside the owned media directory.
+            outside=Path(self.tmp.name)/'outside-evidence.png'
+            outside.write_bytes(original)
+            source=root/'original.png';source.unlink();source.symlink_to(outside)
+            self.assertEqual(self.client.get(base+'/original').status_code,409)
+            source.unlink()
+            os.mkfifo(source)
+            self.assertEqual(self.client.get(base+'/original').status_code,409)
+            source.unlink();source.write_bytes(original)
+
+    def test_video_download_verified_ranges_and_capacity_release(self):
+        from unittest.mock import patch
+        import numpy as np,threading
+        cv=vision.cv(); p=Path(self.tmp.name)/'video-ranges.mp4'
+        writer=cv.VideoWriter(str(p),cv.VideoWriter_fourcc(*'mp4v'),6,(160,120))
+        self.assertTrue(writer.isOpened())
+        for i in range(18):writer.write(np.full((120,160,3),i,np.uint8))
+        writer.release()
+        original=p.read_bytes()
+        out=self.wait(self.upload(original,video=True));url='/api/inspections/'+out['id']+'/original'
+        slots=threading.BoundedSemaphore(1)
+        with patch.object(svc,'evidence_downloads',slots):
+            # Saturation refuses the request before making another copy.
+            self.assertTrue(slots.acquire(blocking=False))
+            self.assertEqual(self.client.get(url).status_code,503)
+            slots.release()
+            r=self.client.get(url)
+            self.assertEqual(r.content,original)
+            self.assertEqual(r.headers['accept-ranges'],'bytes')
+            tag=r.headers['etag']
+            for value,expected in [('bytes=0-19',original[:20]),('bytes=20-',original[20:]),('bytes=-16',original[-16:])]:
+                r=self.client.get(url,headers={'Range':value,'If-Range':tag})
+                self.assertEqual(r.status_code,206,r.text[:100])
+                self.assertEqual(r.content,expected)
+                self.assertEqual(int(r.headers['content-length']),len(expected))
+                self.assertTrue(r.headers['content-range'].endswith('/'+str(len(original))))
+            for bad in ('bytes=-0','bytes=0-1,2-3','bytes=999999999-','nope'):
+                r=self.client.get(url,headers={'Range':bad})
+                self.assertEqual(r.status_code,416,bad)
+                self.assertEqual(r.headers['content-range'],'bytes */'+str(len(original)))
+            r=self.client.get(url,headers={'Range':'bytes=0-19','If-Range':'"old"'})
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.content,original)
+            self.assertTrue(slots.acquire(blocking=False))
+            # A response discarded before ASGI starts must not leak its slot.
+            import gc
+            spool=tempfile.SpooledTemporaryFile()
+            spool.write(b"synthetic")
+            abandoned=svc.VerifiedEvidenceResponse(spool,0,9,"application/octet-stream",200,{})
+            del abandoned
+            gc.collect()
+            self.assertTrue(spool.closed)
+            self.assertTrue(slots.acquire(blocking=False))
+            slots.release()
+
     def test_full_record_delete_removes_owned_media_notes_and_history_only(self):
         from unittest.mock import patch
         import numpy as np

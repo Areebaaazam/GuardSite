@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import asyncio, csv, hashlib, hmac, io, json, logging, os, re, secrets, sqlite3, time, uuid, warnings, shutil, threading
+import asyncio, csv, hashlib, hmac, io, json, logging, os, re, secrets, sqlite3, time, uuid, warnings, shutil, threading, stat, tempfile, weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
@@ -9,7 +9,7 @@ from typing import Literal
 from xml.sax.saxutils import escape
 
 from fastapi import FastAPI, Request, HTTPException, Response, UploadFile, File, Form, WebSocket
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field, field_validator
@@ -28,6 +28,7 @@ pool=None
 rate={}
 rate_lock=threading.Lock()
 MAX_ACTIVE_INSPECTIONS=20
+evidence_downloads=threading.BoundedSemaphore(4)
 Image.MAX_IMAGE_PIXELS=16_000_000
 
 def stamp(): return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -498,25 +499,123 @@ def inspection(ident:str,request:Request):
 def source_leaf(mime):
     return {"image/jpeg":"original.jpg","image/png":"original.png","video/mp4":"original.mp4"}[mime]
 
-def check_file(path,expected,key):
+@contextmanager
+def evidence_source(path):
+    # Use one regular file descriptor, pin its directory and reject links
+    # where the platform provides those flags. Nonblocking open avoids
+    # waiting indefinitely on a substituted named pipe.
+    if path.is_symlink() or path.parent.is_symlink():
+        raise OSError("Unexpected symbolic link in evidence storage.")
+    flags=os.O_RDONLY|getattr(os,"O_BINARY",0)|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0)
+    parent_fd=None
+    fd=None
+    try:
+        if os.open in os.supports_dir_fd and hasattr(os,"O_DIRECTORY"):
+            parent_fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|getattr(os,"O_NOFOLLOW",0))
+            fd=os.open(path.name,flags,dir_fd=parent_fd)
+        else:
+            fd=os.open(path,flags)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Evidence is not a regular file.")
+        with os.fdopen(fd,"rb") as source:
+            fd=None
+            yield source
+    finally:
+        if fd is not None:os.close(fd)
+        if parent_fd is not None:os.close(parent_fd)
+
+def check_file(path,expected,key,snapshot=None):
     result={"id":key,"expected_sha256":expected,"actual_sha256":None,"status":"unreadable"}
     try:
-        # Do not follow a substituted link out of the owned evidence folder.
-        if path.is_symlink() or path.parent.is_symlink(): return result
-        if not path.is_file():
-            result["status"]="missing";return result
         digest=hashlib.sha256()
         size=0
-        with path.open("rb") as source:
+        with evidence_source(path) as source:
             while chunk:=source.read(256*1024):
                 size+=len(chunk)
                 if size>MAX: return result
                 digest.update(chunk)
+                if snapshot is not None:snapshot.write(chunk)
         result["actual_sha256"]=digest.hexdigest()
         result["status"]="verified" if hmac.compare_digest(result["actual_sha256"],expected) else "modified"
+    except FileNotFoundError:
+        result["status"]="missing"
     except (OSError,TypeError):
         pass
     return result
+
+def close_evidence_snapshot(snapshot,slots):
+    try:snapshot.close()
+    finally:slots.release()
+
+class VerifiedEvidenceResponse(StreamingResponse):
+    def __init__(self,snapshot,start,length,media_type,status_code,headers):
+        self.snapshot=snapshot
+        def content():
+            snapshot.seek(start)
+            remaining=length
+            while remaining:
+                data=snapshot.read(min(remaining,256*1024))
+                if not data:raise OSError("Verified temporary snapshot became unreadable.")
+                remaining-=len(data)
+                yield data
+        super().__init__(content(),media_type=media_type,status_code=status_code,headers=headers)
+        # Fall back to cleanup if the request is cancelled before ASGI even
+        # invokes the response. Finalizers are idempotent when called normally.
+        self._release=weakref.finalize(self,close_evidence_snapshot,snapshot,evidence_downloads)
+
+    async def __call__(self,scope,receive,send):
+        try:
+            await super().__call__(scope,receive,send)
+        finally:
+            # Always release even if the client disconnects before reading.
+            self._release()
+
+def evidence_range(request,size,etag):
+    headers={"Accept-Ranges":"bytes","ETag":etag}
+    requested=request.headers.get("range")
+    if not requested or (request.headers.get("if-range") and request.headers["if-range"]!=etag):
+        return 0,size,200,headers
+    # Browsers request one contiguous byte range for seeking. Do not accept
+    # unbounded or multipart ranges, which amplify resource usage.
+    match=re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})",requested)
+    if match and (match[1] or match[2]) and size:
+        if match[1]:
+            start=int(match[1]); end=min(size-1,int(match[2])) if match[2] else size-1
+        else:
+            suffix=int(match[2]); start=max(0,size-suffix);end=size-1
+        if 0<=start<=end<size:
+            headers["Content-Range"]=f"bytes {start}-{end}/{size}"
+            return start,end-start+1,206,headers
+    raise HTTPException(416,"Requested evidence range is unavailable.",headers={"Content-Range":f"bytes */{size}","Accept-Ranges":"bytes"})
+
+def serve_verified_evidence(path,expected,key,mime,request,org,ident):
+    if not evidence_downloads.acquire(blocking=False):
+        raise HTTPException(503,"Evidence downloads are busy; try again shortly.")
+    snapshot=None
+    try:
+        # A bounded private temporary snapshot is hashed during its single
+        # source read. Do not subsequently reopen the original pathname.
+        snapshot=tempfile.SpooledTemporaryFile(max_size=1024*1024,mode="w+b")
+        checked=check_file(path,expected,key,snapshot=snapshot)
+        label="Original evidence" if key=="original" else "Evidence frame"
+        if checked["status"]=="missing":raise HTTPException(404,label+" unavailable.")
+        if checked["status"]!="verified":raise HTTPException(409,label+" failed its SHA-256 check.")
+        # Recheck authorization and pending removal after the potentially slow
+        # snapshot read. An already sent response cannot be recalled.
+        if account(request)["org"]!=org:raise HTTPException(404,"Inspection not found.")
+        with db() as c:media_access(ins_get(c,org,ident))
+        size=snapshot.tell()
+        etag='"sha256-'+expected+'"'
+        start,length,code,headers=evidence_range(request,size,etag)
+        headers["Content-Length"]=str(length)
+        response=VerifiedEvidenceResponse(snapshot,start,length,mime,code,headers)
+        snapshot=None  # response takes ownership of snapshot and download slot
+        return response
+    except BaseException:
+        try:
+            if snapshot is not None:snapshot.close()
+        finally:evidence_downloads.release()
+        raise
 
 def evidence_integrity(d):
     if d["retention_state"]!="retained":
@@ -655,12 +754,7 @@ def original(ident:str,request:Request):
     with db() as c:r=ins_get(c,org,ident)
     media_access(r)
     path=folder(r["id"])/source_leaf(r["mime"])
-    checked=check_file(path,r["sha"],"original")
-    if checked["status"]=="missing":
-        raise HTTPException(404,"Original evidence unavailable.")
-    if checked["status"]!="verified":
-        raise HTTPException(409,"Original evidence failed its SHA-256 check.")
-    return FileResponse(path,media_type=r["mime"])
+    return serve_verified_evidence(path,r["sha"],"original",r["mime"],request,org,ident)
 
 @app.get("/api/inspections/{ident}/frames/{key}")
 def frame(ident:str,key:str,request:Request):
@@ -670,12 +764,7 @@ def frame(ident:str,key:str,request:Request):
     item=next((x for x in json.loads(r["frames"]) if x["id"]==key),None)
     if not item:raise HTTPException(404,"Evidence not found.")
     path=folder(r["id"])/(key+".png")
-    checked=check_file(path,item["sha256"],key)
-    if checked["status"]=="missing":
-        raise HTTPException(404,"Evidence frame unavailable.")
-    if checked["status"]!="verified":
-        raise HTTPException(409,"Evidence frame failed its SHA-256 check.")
-    return FileResponse(path,media_type="image/png")
+    return serve_verified_evidence(path,item["sha256"],key,"image/png",request,org,ident)
 
 @app.websocket("/api/ws/{ident}")
 async def ws(socket:WebSocket,ident:str):

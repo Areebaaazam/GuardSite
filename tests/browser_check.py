@@ -50,6 +50,13 @@ def run():
                 import json
                 payload=json.loads(Path(download.value.path()).read_text())
                 assert payload['evidence_integrity']['status']=='verified'
+                # Real HTTP request through the browser context; exact visible
+                # evidence source supports a bounded single range.
+                part=p.request.get(base+payload['original_url'],headers={"Range":"bytes=0-63"})
+                assert part.status==206
+                assert part.body()==png.read_bytes()[:64]
+                assert part.headers['content-range'].startswith('bytes 0-63/')
+
                 assert payload['human_reviews'][0]['note'].startswith('Browser acceptance:')
                 p.once('dialog',lambda dialog:dialog.dismiss())
                 p.get_by_role('button',name='Remove stored evidence media',exact=True).click()
