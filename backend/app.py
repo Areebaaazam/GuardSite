@@ -462,11 +462,14 @@ def ins_view(r,full=False):
     std["demo"]=bool(r["demo"])
     if full:
         for col in ("profile","frames","report","claim"):std[col]=json.loads(r[col]) if r[col] else None
+        std["vision_report_complete"]=report_complete(std["report"]) if std["report"] else None
         std["original_url"]=f'/api/inspections/{r["id"]}/original' if r["retention_state"]=="retained" else None
         if r["retention_state"]!="retained":
             for frame_item in std["frames"] or []:frame_item["url"]=None
     else:
-        std["totals"]=json.loads(r["report"])["totals"] if r["report"] else {}
+        report=json.loads(r["report"]) if r["report"] else None
+        std["vision_report_complete"]=report_complete(report) if report else None
+        std["totals"]=report["totals"] if std["vision_report_complete"] else {}
     return std
 
 @app.get("/api/inspections")
@@ -696,8 +699,10 @@ def inventory_recon(ident:str,request:Request):
     with db() as c:
         row=ins_get(c,org,ident)
         if not row["report"]:raise HTTPException(409,"Complete the inspection first.")
+        report=json.loads(row["report"])
+        if not report_complete(report):raise HTTPException(409,"Vision processing was incomplete. Inventory reconciliation is unavailable.")
         result={}
-        for f in json.loads(row["report"])["findings"]:
+        for f in report["findings"]:
             if f["status"]!="supported" or f["label"]!="qr":continue
             ev=f["evidence"][0]; identifier=ev["identifier"]
             data=result.setdefault(identifier,{"counts":{},"examples":[]})
@@ -712,6 +717,13 @@ def inventory_recon(ident:str,request:Request):
                      "observed_count_differs" if expected[k]["expected"]!=max(result[k]["counts"].values()) else "visible_count_matches"))}
                 for k in sorted(expected.keys()|result.keys())]
 
+def report_complete(report):
+    # Existing databases may still hold reports from the previous behavior.
+    # Do not delete or rewrite their findings; retain JSON for investigation.
+    agents=report.get("agents",[])
+    vision_passes={a["code"]:a["status"] for a in agents if a.get("code") in ("primary","verifier")}
+    return vision_passes=={"primary":"complete","verifier":"complete"} and not any(a.get("errors") for a in agents)
+
 def csvsafe(v):
     v=str(v or "")
     return "'"+v if v.lstrip().startswith(("=","+","-","@")) or v.startswith(("\t","\r","\n")) else v
@@ -724,6 +736,9 @@ def export(ident:str,fmt:str,request:Request):
         d["human_reviews"]=[dict(x) for x in c.execute("SELECT finding,status,note,assignee,updated FROM incident WHERE org=? AND inspection_id=? ORDER BY updated,finding",(org,ident))]
     if not d["report"]:raise HTTPException(409,"No completed report to export.")
     d["evidence_integrity"]=evidence_integrity(d)
+    d["vision_report_complete"]=report_complete(d["report"])
+    if not d["vision_report_complete"] and fmt.casefold() in ("pdf","csv"):
+        raise HTTPException(409,"Vision processing was incomplete. Download the JSON report for investigation.")
     if d["evidence_integrity"]["status"]!="verified" and fmt.casefold() in ("pdf","csv"):
         raise HTTPException(409,"Evidence files need attention. Download the JSON integrity manifest for investigation.")
     fmt=fmt.casefold(); buf=io.BytesIO()
@@ -794,7 +809,9 @@ def evaluate(ident:str,body:GroundTruth,request:Request):
     actual={q["id"] for q in r["frames"]}; ids=[q.frame_id for q in body.frames]
     if len(set(ids))!=len(ids) or not actual.issuperset(ids):
         raise HTTPException(422,"Ground truth must use distinct frame IDs from this inspection.")
-    report=r["report"]; results={}
+    report=r["report"]
+    if not report_complete(report):raise HTTPException(409,"Vision processing was incomplete. Evaluation metrics are unavailable.")
+    results={}
     for variant in ("primary_only","verifier_only","two_pass_overlap"):
         tp=fp=fn=0; values=[]
         for entry in body.frames:

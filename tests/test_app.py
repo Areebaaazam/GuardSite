@@ -259,6 +259,55 @@ class Integration(unittest.TestCase):
         self.assertLessEqual(len(times),12)
 
 
+    def test_detector_failure_blocks_report_and_derived_decisions(self):
+        from unittest.mock import patch
+        # Actual OpenCV QR still decodes the fixture, but the separately
+        # configured vision weights do not exist. This is not a mocked detector.
+        with patch.dict(os.environ, {"SITEGUARDS_PRIMARY_WEIGHTS":str(Path(self.tmp.name)/"missing-model.pt")}):
+            response=self.upload(count_label="qr",count=0)
+            self.assertEqual(response.status_code,202,response.text)
+            ident='/api/inspections/'+response.json()['id']
+            for _ in range(180):
+                out=self.client.get(ident).json()
+                if out['state'] in ('failed','complete'):break
+                time.sleep(.05)
+        self.assertEqual(out['state'],'failed',out)
+        self.assertIn('Primary Inspector',out['error'])
+        self.assertIsNone(out['report'])
+        self.assertEqual(self.client.get(ident+'/original').content,self.png)
+        self.assertEqual(self.client.get(ident+'/integrity').json()['status'],'verified')
+        for fmt in ('pdf','csv','json'):
+            self.assertEqual(self.client.get(ident+'/export.'+fmt).status_code,409)
+        self.assertEqual(self.client.get(ident+'/inventory').status_code,409)
+        self.assertEqual(self.client.post(ident+'/evaluate',json={"frames":[{"frame_id":out['frames'][0]['id'],"objects":[]}]}).status_code,409)
+        # Correcting the configuration restores the real QR processing path.
+        recovered=self.wait(self.upload(count_label="qr",count=0))
+        self.assertTrue(recovered['vision_report_complete'])
+        self.assertIn('contradicted',recovered['report']['totals'])
+
+    def test_legacy_degraded_report_not_counted_or_exported_as_complete(self):
+        out=self.wait(self.upload(count_label="qr",count=0))
+        base='/api/inspections/'+out['id']
+        # Recreate historical schema content, not an actual successful
+        # detector run; old versions stored a degraded report with findings.
+        out['report']['agents'][0]['status']='degraded'
+        out['report']['agents'][0]['errors']=['Historical detector failure']
+        svc.update_job(out['id'],report=svc.dump(out['report']))
+        historical=self.client.get(base).json()
+        self.assertFalse(historical['vision_report_complete'])
+        self.assertIn('contradicted',historical['report']['totals'])
+        summary=next(r for r in self.client.get('/api/inspections').json() if r['id']==out['id'])
+        self.assertEqual(summary['totals'],{})
+        self.assertFalse(summary['vision_report_complete'])
+        report=self.client.get(base+'/export.json')
+        self.assertEqual(report.status_code,200)
+        self.assertFalse(report.json()['vision_report_complete'])
+        self.assertEqual(report.json()['report'],out['report'])
+        self.assertEqual(self.client.get(base+'/inventory').status_code,409)
+        self.assertEqual(self.client.post(base+'/evaluate',json={"frames":[{"frame_id":out['frames'][0]['id'],"objects":[]}]}).status_code,409)
+        for fmt in ('pdf','csv'):
+            self.assertEqual(self.client.get(base+'/export.'+fmt).status_code,409)
+
     def test_partial_or_unverifiable_video_cannot_publish_report(self):
         from unittest.mock import patch
         import numpy as np

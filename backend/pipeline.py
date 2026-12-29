@@ -68,6 +68,12 @@ def run(inputs, site, claim, observer, progress, ablate=()):
         return byframe,sorted(providers),sorted(errors)
     a=agent(0,lambda:observations("primary"),lambda r:f"{sum(map(len,r.values()))} localized observations on {len(r)} frames.")
     b=agent(1,lambda:observations("verifier"),lambda r:f"{sum(map(len,r.values()))} observations without reading the primary claims.")
+    # Runtime detector errors are not equivalent to a successful empty result.
+    # A partial observation set can otherwise support an exact claim, produce
+    # a false count contradiction, or hide conflicting PPE observations.
+    if any(r["status"]=="degraded" for r in runs):
+        failed=", ".join(r["name"] for r in runs if r["status"]=="degraded")
+        raise ValueError(f"Vision processing was incomplete ({failed}). No inspection report was produced. Check the configured detectors and re-upload to retry.")
     a=a or {};b=b or {}
     rules=site.get("rules",[])
     agent(2,lambda:(rules,["Versioned internal rules"],[]),lambda r:f"{len(r)} site rules available. No legal compliance determination.")
@@ -133,6 +139,5 @@ def run(inputs, site, claim, observer, progress, ablate=()):
     outcome=dict(Counter(x["status"] for x in findings))
     agent(5,lambda:(outcome,["Template; adjudicated data only"],[]),lambda r:"Rendered an evidence-only report.")
     if not findings: notices.append("No localized matches in sampled views. This does not mean the area is safe.")
-    if any(x["status"]=="degraded" for x in runs): notices.append("At least one detector failed. Check the recorded errors; results may be incomplete.")
     return {"findings":findings,"observations":{"primary":a,"verifier":b},"agents":runs,"totals":outcome,"notices":notices,
             "statement":"Assistive inspection only. Image evidence cannot certify safety or authorize disciplinary action."}
