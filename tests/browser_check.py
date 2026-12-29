@@ -106,6 +106,30 @@ def run():
                 assert retained['evidence_integrity']['status']=='media_purged'
                 assert retained['human_reviews'][0]['note'].startswith('Browser acceptance:')
                 assert not (Path(temp)/'media'/retained['id']).exists()
+                # Recreate an old persisted incomplete report only in this
+                # disposable workspace. Actual review UI and API must now
+                # preserve the prior acknowledgement but reject any new one.
+                import sqlite3
+                legacy_report=retained['report']
+                legacy_report['agents'][0]['status']='degraded'
+                legacy_report['agents'][0]['errors']=['Historical synthetic detector failure']
+                with sqlite3.connect(Path(temp)/'workspace.sqlite3') as db:
+                    db.execute("UPDATE inspection SET report=? WHERE id=?",(json.dumps(legacy_report),retained['id']))
+                p.locator('nav [data-page=incidents]').click()
+                queue_row=p.locator('tr').filter(has=p.locator('[data-review-finding="'+finding_id+'"]'))
+                queue_row.get_by_text('Historical incomplete evidence · read-only',exact=True).wait_for()
+                queue_row.locator('[data-review-finding="'+finding_id+'"]').click()
+                p.get_by_text('Historical incomplete evidence · read-only.',exact=True).wait_for()
+                p.get_by_text('Prior saved decision (historical)',exact=True).wait_for()
+                assert p.get_by_text(ack_note,exact=True).is_visible()
+                assert not p.locator('#reviewForm').count()
+                assert not p.get_by_role('link',name='PDF',exact=True).count()
+                legacy_url=base+'/api/inspections/'+retained['id']
+                assert p.request.put(legacy_url+'/review/'+finding_id,data={'status':'resolved','note':'Blocked synthetic resolution','revision':2}).status==409
+                legacy=p.request.get(legacy_url+'/export.json').json()
+                assert legacy['vision_report_complete'] is False
+                assert legacy['human_reviews'][0]['status']=='acknowledged'
+                assert legacy['human_reviews'][0]['revision']==2
                 # An actual invalid MP4 with an ftyp header enters the decoder;
                 # the operator sees explicit failure and no completed report.
                 malformed=Path(temp)/'unplayable.mp4'
@@ -224,7 +248,7 @@ def run():
                 p.locator('#authGo').wait_for(state='visible')
                 p.wait_for_function("()=>!document.querySelector('#authGo').disabled")
                 b.close()
-            print('PASS Chromium: unplayable video failed without a report, account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out failure/retry, two-tab clearing, exact finding reopened, saved review prefilled, stale resolution rejected and latest acknowledgement reloaded, held old response fenced, synthetic late camera acquisition stopped, stale read/write/logout blocked, old cookie revoked; separate full record deletion cancelled then explicitly typed and confirmed, source/report/review removed, minimal deletion marker verified.')
+            print('PASS Chromium: unplayable video failed without a report, account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out failure/retry, two-tab clearing, exact finding reopened, saved review prefilled, stale resolution rejected and latest acknowledgement reloaded, historical incomplete review read-only in detail and queue with prior decision preserved, held old response fenced, synthetic late camera acquisition stopped, stale read/write/logout blocked, old cookie revoked; separate full record deletion cancelled then explicitly typed and confirmed, source/report/review removed, minimal deletion marker verified.')
         finally:
             proc.terminate();proc.wait(timeout=10)
 def run_detector_failure():

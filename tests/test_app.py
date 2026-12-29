@@ -528,6 +528,12 @@ class Integration(unittest.TestCase):
     def test_legacy_degraded_report_not_counted_or_exported_as_complete(self):
         out=self.wait(self.upload(count_label="qr",count=0))
         base='/api/inspections/'+out['id']
+        existing=next(f['id'] for f in out['report']['findings'] if f['label']=='qr')
+        unreviewed=next(f['id'] for f in out['report']['findings'] if f['label']=='count_claim')
+        prior=self.client.put(base+'/review/'+existing,json={'status':'acknowledged','note':'Historical prior acknowledgement','revision':0})
+        self.assertEqual(prior.status_code,200)
+        prior_record=prior.json()['review']
+        prior_history=self.client.get(base+'/history').json()
         # Recreate historical schema content, not an actual successful
         # detector run; old versions stored a degraded report with findings.
         out['report']['agents'][0]['status']='degraded'
@@ -543,6 +549,20 @@ class Integration(unittest.TestCase):
         self.assertEqual(report.status_code,200)
         self.assertFalse(report.json()['vision_report_complete'])
         self.assertEqual(report.json()['report'],out['report'])
+        self.assertEqual(report.json()['human_reviews'],[prior_record])
+        # Prior saved reviews stay readable but cannot receive new decisions;
+        # unreviewed findings also cannot be given a new resolution.
+        for finding,revision in ((existing,1),(unreviewed,0)):
+            response=self.client.put(base+'/review/'+finding,json={'status':'resolved','note':'Invalid new resolution','revision':revision})
+            self.assertEqual(response.status_code,409,response.text)
+            self.assertIn('read-only',response.json()['detail'])
+        self.assertEqual(self.client.get(base).json()['human_reviews'],[prior_record])
+        self.assertEqual(self.client.get(base+'/history').json(),prior_history)
+        queue=next(r for r in self.client.get('/api/incidents').json() if r['inspection_id']==out['id'])
+        self.assertEqual(queue['status'],'acknowledged')
+        self.assertEqual(queue['note'],prior_record['note'])
+        self.assertFalse(queue['vision_report_complete'])
+        self.assertTrue(queue['review_read_only'])
         self.assertEqual(self.client.get(base+'/inventory').status_code,409)
         self.assertEqual(self.client.post(base+'/evaluate',json={"frames":[{"frame_id":out['frames'][0]['id'],"objects":[]}]}).status_code,409)
         for fmt in ('pdf','csv'):

@@ -822,6 +822,8 @@ def review(ident:str,finding:str,body:Review,request:Request):
         row=ins_get(c,org,ident)
         if row["demo"]:raise HTTPException(409,"Demo reviews cannot write to the real incident log.")
         result=json.loads(row["report"] or "{}")
+        if not report_complete(result):
+            raise HTTPException(409,"Vision processing was incomplete. Historical findings and prior reviews are read-only; re-upload after correcting the detectors.")
         if not any(f["id"]==finding for f in result.get("findings",[])):raise HTTPException(404,"Finding not found.")
         current=c.execute("SELECT revision FROM incident WHERE org=? AND inspection_id=? AND finding=?",(org,ident,finding)).fetchone()
         previous=current["revision"] if current else 0
@@ -848,6 +850,8 @@ def incidents(request:Request):
         for row in rows:
             entry=dict(row)
             report=json.loads(entry.pop("report") or "{}")
+            entry["vision_report_complete"]=report_complete(report)
+            entry["review_read_only"]=not entry["vision_report_complete"]
             entry["finding_label"]=next((f["label"] for f in report.get("findings",[]) if f["id"]==entry["finding"]),"Historical finding")
             data.append(entry)
     return data
