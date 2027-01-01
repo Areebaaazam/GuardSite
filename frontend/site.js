@@ -9,7 +9,7 @@ const mode={"construction":"Construction","warehouse":"Warehouse","industrial":"
 const steps=["Primary inspector","Independent verifier","Safety & policy","Contradiction check","Adjudication","Final report"];
 const empty=msg=>'<div class="empty">'+e(msg)+'</div>';
 const datetime=s=>new Date(s).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"});
-const blankState=()=>({page:"overview",demo:false,user:null,sites:[],runs:[],inspection:null,selected:null,frame:null,integrity:null,records:[],siteChoice:"",zonePoints:[],draw:false,batchMode:false,batch:null,intakeBusy:false});
+const blankState=()=>({page:"overview",demo:false,user:null,sites:[],runs:[],inspection:null,selected:null,frame:null,integrity:null,records:[],siteChoice:"",zonePoints:[],draw:false,batchMode:false,batch:null,batchHistory:[],intakeBusy:false});
 let state=blankState();
 let showRegister=false,socket=null,retimer=null,noticeTimer=null,stream=null,shot=null,trackingEpoch=0;
 let viewReference=null, viewEpoch=0, viewRequests=new AbortController(), evaluationURL=null, logoutReference=null;
@@ -118,10 +118,11 @@ function overview(){
     (launched?'<div class="table-scroll"><table class="table"><thead><tr><th>Evidence source</th><th>Site</th><th>State</th><th>Time</th></tr></thead><tbody>'+state.runs.map(r=>'<tr><td>'+button(r.filename,'data-run="'+e(r.id)+'"',"textbutton")+'</td><td>'+e(bysite(r.site)?.name||(r.demo?"Synthetic fixture":"Site"))+'</td><td>'+status(r.vision_report_complete===false?'degraded':r.state)+'</td><td>'+e(datetime(r.created))+'</td></tr>').join("")+'</tbody></table></div>':empty("No inspections yet. Create a site, upload media, or run the synthetic QR demo."))+'</div>';
 }
 function workspace(){
+  if(state.batchMode==="history")return batchHistoryView();
   if(state.batchMode)return batchView();
   return state.inspection?resultView(state.inspection):
   title("New inspection","02 / EVIDENCE INTAKE","Start with an image or a short recorded clip. The verifier scans the source without seeing the primary conclusions.",
-  '<div class="chip-row">'+button("Run synthetic QR demo",'data-cmd="demo"')+(state.sites.length?button("Recorded file batch",'data-cmd="batchStart"'):"")+'</div>')+
+  '<div class="chip-row">'+button("Run synthetic QR demo",'data-cmd="demo"')+(state.sites.length?button("Recorded file batch",'data-cmd="batchStart"')+button("Saved batch records",'data-cmd="batchHistory"'):"")+'</div>')+
   (state.sites.length?
     '<form id="upForm" class="panel autoform"><div class="subhead"><h2>Source and site</h2><span class="tag">REAL UPLOAD</span></div>'+
     '<div class="inline"><label>Inspection site<select name="site_id" required>'+sitesOptions(state.siteChoice)+'</select></label><label>Zone name<input name="zone" maxlength="80" placeholder="Aisle 04" value="Unspecified"></label></div>'+
@@ -150,11 +151,26 @@ function batchView(){
    '<button class="primary" type="submit">Start batch inspection</button></form>':
    '<section class="panel" id="batchResults"><div class="subhead"><h2>Batch progress</h2><span class="tag">'+(b.active?"IN PROGRESS":"FINISHED")+'</span></div>'+
    '<p role="status" aria-live="polite">'+e(b.items.filter(x=>!["waiting","uploading","queued","running"].includes(x.status)).length)+" / "+b.items.length+' settled. '+(b.cancel?"Stop requested. No further files will be sent.":"")+'</p>'+
-   '<p class="muted">A ready report is not a safety clearance. Accepted inspections remain in your normal inspection history, including failures. Stop only prevents further uploads; it does not terminate or delete an accepted inspection. Leaving this view, opening a record, refreshing or signing out discards the local batch summary.</p>'+
+   '<p class="muted">A ready report is not a safety clearance. Accepted inspections remain in your normal inspection history, including failures. Stop only prevents further uploads; it does not terminate or delete an accepted inspection. Leaving this view, refreshing or signing out discards unsent selections and the local summary. Recover accepted slots from Saved batch records; never retry an unconfirmed slot blindly.</p>'+
    (b.active?button("Stop remaining uploads",'data-cmd="batchStop" '+(b.cancel?"disabled":""),"quiet"):"")+
    '<div class="table-scroll"><table class="table"><thead><tr><th>File</th><th>Status</th><th>Details</th></tr></thead><tbody>'+
    b.items.map((x,i)=>'<tr data-batch-row="'+i+'"><td>'+e(x.name)+'</td><td>'+e(batchStateLabel[x.status]||"Unknown")+'</td><td>'+e(x.detail||"")+(x.id&&!b.active?' '+button("Open inspection",'data-run="'+e(x.id)+'"',"textbutton"):"")+'</td></tr>').join("")+
-   '</tbody></table></div>'+(!b.active?button("Start another batch",'data-cmd="batchStart"',"primary"):"")+'</section>');
+   '</tbody></table></div>'+(!b.active?button("Start another batch",'data-cmd="batchStart"',"primary")+button("Saved batch records",'data-cmd="batchHistory"'):"")+'</section>');
+}
+function batchHistoryView(){
+ const groups=state.batchHistory;
+ return title("Saved batch records","02 / EVIDENCE INTAKE","Recent accepted records from this workspace (up to 20 batches). These are not a background upload queue.",button("Back to single inspection",'data-cmd="batchClose"'))+
+ '<div class="callout warn">A missing slot means no surviving accepted record was found. It may have been unsent, rejected, deleted or still arriving. Refresh records before making a new upload. No files are resumed automatically, and no group-level safety verdict is made.</div>'+
+ button("Refresh saved records",'data-cmd="batchHistory"')+
+ (groups.length?groups.map(b=>{
+  const slots=new Map(b.records.map(r=>[r.position,r]));
+  const rows=Array.from({length:b.count},(_,i)=>{
+    const r=slots.get(i+1);
+    const label=!r?"No accepted record found":r.state==="complete"&&r.vision_report_complete!==true?"Inspection failed":r.state==="delete_pending"?"Record unavailable":batchStateLabel[r.state]||"Unknown";
+    return '<tr><td>'+e(i+1)+'</td><td>'+e(r?.filename||"—")+'</td><td>'+e(label)+'</td><td>'+(r&&r.state!=="delete_pending"?button("Open inspection",'data-run="'+e(r.id)+'"',"textbutton"):"")+'</td></tr>';
+  }).join("");
+  return '<section class="panel" data-saved-batch="'+e(b.id)+'"><div class="subhead"><h2>Batch '+e(b.id.slice(0,8))+'</h2><span class="tag">'+e(b.records.length)+' / '+e(b.count)+' surviving records</span></div><div class="table-scroll"><table class="table"><thead><tr><th>Slot</th><th>File</th><th>Status</th><th>Record</th></tr></thead><tbody>'+rows+'</tbody></table></div></section>';
+ }).join(""):empty("No accepted batch records in this workspace."));
 }
 function renderBatch(b){
  if(state.batch!==b||!state.batchMode||state.page!=="workspace")return;
@@ -173,7 +189,7 @@ async function runBatch(data){
  if(files.length<2||files.length>BATCH_LIMIT||files.some(f=>!f.size||f.size>FILE_BYTES)||files.reduce((n,f)=>n+f.size,0)>BATCH_BYTES)
    throw Error("Select 2–8 non-empty files, each at most 40 MiB and 160 MiB total.");
  const options={site_id:data.get("site_id"),zone:data.get("zone"),source:data.get("source")};
- const epoch=viewEpoch,b={active:true,cancel:false,items:files.map(f=>({name:f.name.slice(0,160),file:f,status:"waiting",detail:"",id:null}))};
+ const epoch=viewEpoch,b={id:crypto.randomUUID().replaceAll("-",""),active:true,cancel:false,items:files.map(f=>({name:f.name.slice(0,160),file:f,status:"waiting",detail:"",id:null}))};
  // No file references in application storage or on the server before its turn.
  files.length=0;data.delete("files");
  state.batch=b;state.demo=false;stopCamera();stopTracking();renderBatch(b);
@@ -183,6 +199,7 @@ async function runBatch(data){
      if(!active()||b.cancel)break;
      const payload=new FormData();
      for(const [key,value] of Object.entries(options))payload.set(key,value);
+     payload.set("batch_id",b.id);payload.set("batch_count",String(b.items.length));payload.set("batch_position",String(b.items.indexOf(row)+1));
      payload.set("file",row.file);row.file=null;
      row.status="uploading";row.detail="Sending to the local inspection server.";renderBatch(b);
      try{
@@ -193,7 +210,7 @@ async function runBatch(data){
      }catch(err){
        if(!active())return;
        if([400,413,415,422].includes(err?.httpStatus)){row.status="rejected";row.detail=err.message;renderBatch(b);continue;}
-       row.status="unknown";row.detail="Upload outcome could not be established. Check inspection history before retrying. "+(err.httpStatus?err.message:"");
+       row.status="unknown";row.detail="Upload outcome could not be established. Check Saved batch records and inspection history before retrying. "+(err.httpStatus?err.message:"");
        discardRemaining(b);break;
      }finally{payload.delete("file");}
      if(!active())return;
@@ -368,6 +385,12 @@ document.addEventListener("click",async ev=>{
   if(!cmd)return;
   if(cmd==="new"){if(batchBusy())return;state.batchMode=false;state.batch=null;state.inspection=null;go("workspace");}
   if(cmd==="batchStart"){if(batchBusy()||state.intakeBusy)return;state.batchMode=true;state.batch=null;state.inspection=null;stopCamera();stopTracking();render();}
+  if(cmd==="batchHistory"){
+    if(batchBusy()||state.intakeBusy)return;
+    x.disabled=true;
+    try{const groups=await api("/recorded-batches");requireView(epoch);if(!x.isConnected||state.page!=="workspace"||batchBusy()||state.intakeBusy)return;state.batchMode="history";state.batch=null;state.inspection=null;state.batchHistory=groups;stopCamera();stopTracking();render();}
+    finally{if(x.isConnected)x.disabled=false;}
+  }
   if(cmd==="batchClose"){if(batchBusy())return;state.batchMode=false;state.batch=null;render();}
   if(cmd==="batchStop"){if(batchBusy())discardRemaining(state.batch);}
   if(cmd==="toggleDemo"){state.demo=!state.demo;await refresh();render();}

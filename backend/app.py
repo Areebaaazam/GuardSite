@@ -90,10 +90,16 @@ async def lifespan(app):
                 c.execute("ALTER TABLE inspection ADD COLUMN purged_at TEXT")
             if "delete_requested_at" not in columns:
                 c.execute("ALTER TABLE inspection ADD COLUMN delete_requested_at TEXT")
+            # Only accepted inspections carry batch metadata. Nothing is persisted
+            # about files that were never accepted (including filenames).
+            for column, kind in (("batch_id","TEXT"),("batch_position","INTEGER"),("batch_count","INTEGER")):
+                if column not in columns:
+                    c.execute(f"ALTER TABLE inspection ADD COLUMN {column} {kind}")
+            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS inspection_batch_slot ON inspection(org,batch_id,batch_position) WHERE batch_id IS NOT NULL")
             incident_columns={row["name"] for row in c.execute("PRAGMA table_info(incident)")}
             if "revision" not in incident_columns:
                 c.execute("ALTER TABLE incident ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
-            c.execute("PRAGMA user_version=4")
+            c.execute("PRAGMA user_version=5")
             c.execute("DELETE FROM session WHERE expires<=?", (int(time.time()),))
             c.execute("UPDATE inspection SET state='failed', error='Worker was interrupted. Re-upload to retry.' WHERE state IN ('queued','running')")
             pending=[(r["org"],r["id"]) for r in c.execute("SELECT org,id FROM inspection WHERE retention_state='purge_pending' AND delete_requested_at IS NULL AND state IN ('complete','failed')")]
@@ -385,7 +391,7 @@ def job(ident,p,mime,profile,claim):
         log.exception("Inspection %s failed",ident)
         update_job(ident,frames=dump(records),state="failed",error=str(e) if isinstance(e,(vision.VisionUnavailable,ValueError)) else "Inspection failed. See server logs.",message="Unable to complete inspection.")
 
-def create_inspection(org,profile,ident,p,filename,mime,sha,source,zone,demo,claim):
+def create_inspection(org,profile,ident,p,filename,mime,sha,source,zone,demo,claim,batch=None):
     with db() as c:
         # Reserve queue capacity transactionally across all intake routes.
         # A concurrent request cannot pass a stale count and then enqueue.
@@ -394,12 +400,19 @@ def create_inspection(org,profile,ident,p,filename,mime,sha,source,zone,demo,cla
             raise HTTPException(429,"Wait for an active inspection to finish first.")
         if c.execute("SELECT count(*) FROM inspection WHERE state IN ('queued','running')").fetchone()[0]>=MAX_ACTIVE_INSPECTIONS:
             raise HTTPException(429,"The inspection engine is busy. Try again shortly.")
+        if batch:
+            batch_id, position, count = batch
+            if c.execute("SELECT 1 FROM inspection WHERE org=? AND batch_id=? AND (batch_position=? OR batch_count<>?)",
+                         (org,batch_id,position,count)).fetchone():
+                raise HTTPException(409,"This batch slot is already recorded or its size conflicts. Review batch history.")
+        else:
+            batch_id=position=count=None
         dup=c.execute("SELECT id FROM inspection WHERE org=? AND demo=? AND sha=? AND delete_requested_at IS NULL ORDER BY created LIMIT 1",(org,int(demo),sha)).fetchone()
         snapshot={**profile,"source":source,"zone":zone}
-        c.execute("""INSERT INTO inspection(id,org,site,profile,zone,source,created,filename,mime,sha,demo,duplicate_of,state,claim)
-                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        c.execute("""INSERT INTO inspection(id,org,site,profile,zone,source,created,filename,mime,sha,demo,duplicate_of,state,claim,batch_id,batch_position,batch_count)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                   (ident,org,profile["id"],dump(snapshot),zone,source,stamp(),filename,mime,sha,int(demo),dup["id"] if dup else None,
-                   "queued",dump(claim) if claim else None))
+                   "queued",dump(claim) if claim else None,batch_id,position,count))
         audit(c,org,"inspection_queued",ident,{"demo":demo,"sha256":sha})
     try:
         pool.submit(job,ident,p,mime,snapshot,claim)
@@ -412,7 +425,9 @@ def create_inspection(org,profile,ident,p,filename,mime,sha,source,zone,demo,cla
 @app.post("/api/inspections",status_code=202)
 async def inspect(request:Request,site_id:str=Form(...),file:UploadFile=File(...),
                   source:str=Form("Upload",max_length=80),zone:str=Form("Unspecified",max_length=80),
-                  note:str=Form("",max_length=2000),count_label:str=Form("",max_length=40),count:int|None=Form(None,ge=0,le=1000)):
+                  note:str=Form("",max_length=2000),count_label:str=Form("",max_length=40),count:int|None=Form(None,ge=0,le=1000),
+                  batch_id:str|None=Form(None,max_length=32),batch_position:int|None=Form(None,ge=1,le=8),
+                  batch_count:int|None=Form(None,ge=2,le=8)):
     org=account(request)["org"]; throttle(request,"inspection:"+org,12,60)
     with db() as c:
         profile=site_get(c,org,site_id)
@@ -423,6 +438,12 @@ async def inspect(request:Request,site_id:str=Form(...),file:UploadFile=File(...
     if count_label and not re.fullmatch(r"[a-z0-9_]+",count_label.casefold()):
         raise HTTPException(422,"Use a detector class such as person or qr.")
     claim={"type":"count","label":count_label.casefold(),"count":count} if count is not None else ({"type":"manual","text":note.strip()} if note.strip() else None)
+    batch=None
+    if any(v is not None for v in (batch_id,batch_position,batch_count)):
+        if (not batch_id or not re.fullmatch(r"[a-f0-9]{32}",batch_id) or
+                batch_position is None or batch_count is None or batch_position>batch_count or claim is not None):
+            raise HTTPException(422,"Supply valid batch metadata without a shared claim.")
+        batch=(batch_id,batch_position,batch_count)
     ident=uid(); d=folder(ident);d.mkdir(exist_ok=False); tmp=d/"upload.tmp"
     size=0;digest=hashlib.sha256()
     try:
@@ -439,7 +460,7 @@ async def inspect(request:Request,site_id:str=Form(...),file:UploadFile=File(...
         raise
     finally: await file.close()
     try:
-        return create_inspection(org,profile,ident,path,Path((file.filename or "upload").replace(chr(92),"/")).name[:160],mime,digest.hexdigest(),source,zone,False,claim)
+        return create_inspection(org,profile,ident,path,Path((file.filename or "upload").replace(chr(92),"/")).name[:160],mime,digest.hexdigest(),source,zone,False,claim,batch)
     except HTTPException:
         shutil.rmtree(d)
         raise
@@ -493,6 +514,27 @@ def ins_view(r,full=False):
 def inspections(request:Request,demo:bool=False):
     org=account(request)["org"]
     with db() as c:return [ins_view(x) for x in c.execute("SELECT * FROM inspection WHERE org=? AND demo=? ORDER BY created DESC,rowid DESC LIMIT 100",(org,int(demo)))]
+
+@app.get("/api/recorded-batches")
+def recorded_batches(request:Request):
+    """Reconcile recent accepted batch slots from authoritative owned records.
+    Absent slots are intentionally unknown: rejected/unsent/deleted/late intake
+    cannot be inferred from the surviving inspection records.
+    """
+    org=account(request)["org"]
+    with db() as c:
+        rows=c.execute("""SELECT * FROM inspection WHERE org=? AND demo=0 AND batch_id IN (
+            SELECT batch_id FROM inspection WHERE org=? AND demo=0 AND batch_id IS NOT NULL
+            GROUP BY batch_id ORDER BY MAX(rowid) DESC LIMIT 20)
+            ORDER BY rowid DESC""",(org,org)).fetchall()
+        batches={}
+        for row in rows:
+            batch=batches.setdefault(row["batch_id"],{"id":row["batch_id"],"count":row["batch_count"],"records":[]})
+            view=ins_view(row)
+            batch["records"].append({**{k:view.get(k) for k in ("id","filename","state","vision_report_complete","created")},
+                                     "position":row["batch_position"]})
+        for batch in batches.values(): batch["records"].sort(key=lambda r:r["position"])
+        return list(batches.values())
 
 @app.get("/api/inspections/{ident}")
 def inspection(ident:str,request:Request):

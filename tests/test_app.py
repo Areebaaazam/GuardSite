@@ -65,6 +65,32 @@ class Integration(unittest.TestCase):
         self.assertEqual(independent.get('/api/auth/me').json()['username'],owner['username'])
         self.assertEqual(browser.get('/').headers['cache-control'],'no-store')
 
+    def test_saved_batch_records_scope_slots_and_deletion(self):
+        batch_id="a"*32
+        meta={"batch_id":batch_id,"batch_count":3,"batch_position":1}
+        self.assertEqual(self.upload(batch_id=batch_id).status_code,422)
+        self.assertEqual(self.upload(**{**meta,"batch_position":4}).status_code,422)
+        self.assertEqual(self.upload(**meta,note="No shared claim").status_code,422)
+        one=self.wait(self.upload(**meta))
+        self.assertEqual(self.upload(**meta).status_code,409)
+        self.assertEqual(self.upload(**{**meta,"batch_position":2,"batch_count":4}).status_code,409)
+        three=self.wait(self.upload(**{**meta,"batch_position":3}))
+        groups=self.client.get("/api/recorded-batches").json()
+        saved=next(g for g in groups if g["id"]==batch_id)
+        self.assertEqual(saved["count"],3)
+        self.assertEqual([(r["position"],r["id"],r["state"]) for r in saved["records"]],
+                         [(1,one["id"],"complete"),(3,three["id"],"complete")])
+        self.assertNotIn("sha",saved["records"][0])
+        alternate=TestClient(svc.app,base_url="http://localhost")
+        self.assertEqual(alternate.get("/api/recorded-batches").status_code,401)
+        self.assertEqual(alternate.post("/api/auth/register",json={"username":"batch.other","password":"synthetic-test-password"}).status_code,201)
+        self.assertEqual(alternate.get("/api/recorded-batches").json(),[])
+        self.assertEqual(self.client.request("DELETE","/api/inspections/"+one["id"],json={"confirm":"DELETE_INSPECTION"}).status_code,200)
+        saved=next(g for g in self.client.get("/api/recorded-batches").json() if g["id"]==batch_id)
+        self.assertEqual([r["id"] for r in saved["records"]],[three["id"]])
+        self.assertEqual(self.client.request("DELETE","/api/inspections/"+three["id"],json={"confirm":"DELETE_INSPECTION"}).status_code,200)
+        self.assertFalse(any(g["id"]==batch_id for g in self.client.get("/api/recorded-batches").json()))
+
     def test_demo_no_real_records_and_actual_qr(self):
         out=self.wait(self.client.post('/api/demo'))
         self.assertTrue(out['demo'])
@@ -616,7 +642,7 @@ class Migration(unittest.TestCase):
             svc.DATA=Path(directory)
             try:
                 # Construct an original v1 schema, then use the real new lifecycle.
-                v1=(svc.ROOT/'backend/schema.sql').read_text().replace(", retention_state TEXT NOT NULL DEFAULT 'retained', purged_at TEXT, delete_requested_at TEXT","").replace(", revision INTEGER NOT NULL DEFAULT 1","").replace("user_version=4","user_version=1")
+                v1=(svc.ROOT/'backend/schema.sql').read_text().replace(", retention_state TEXT NOT NULL DEFAULT 'retained', purged_at TEXT, delete_requested_at TEXT","").replace(", revision INTEGER NOT NULL DEFAULT 1","").replace(", batch_id TEXT, batch_position INTEGER, batch_count INTEGER","").replace("user_version=5","user_version=1")
                 with sqlite3.connect(svc.DATA/'workspace.sqlite3') as c:
                     c.executescript(v1)
                     c.execute("INSERT INTO site VALUES(?,?,?,?,?,?)",('oldsite','oldorg','Existing site','warehouse','[]','2026-12-01'))
@@ -633,7 +659,10 @@ class Migration(unittest.TestCase):
                     self.assertIsNone(row['delete_requested_at'])
                     legacy_review=c.execute("SELECT status,note,assignee,revision FROM incident WHERE id='old-review'").fetchone()
                     self.assertEqual(tuple(legacy_review),('reviewed','Preserve prior review','old reviewer',1))
-                    self.assertEqual(c.execute('PRAGMA user_version').fetchone()[0],4)
+                    self.assertEqual(c.execute('PRAGMA user_version').fetchone()[0],5)
+                    self.assertIsNone(row['batch_id'])
+                    self.assertIsNone(row['batch_position'])
+                    self.assertIsNone(row['batch_count'])
             finally:
                 svc.DATA=prior
 

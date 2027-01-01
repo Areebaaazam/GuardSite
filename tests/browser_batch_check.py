@@ -32,10 +32,12 @@ def run():
             bind.bind(("127.0.0.1", 0))
             port = bind.getsockname()[1]
         base = f"http://127.0.0.1:{port}"
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "backend.app:app", "--host", "127.0.0.1",
-             "--port", str(port), "--workers", "1", "--lifespan", "on"],
-            env={**os.environ, "SITEGUARDS_DATA": str(root / "data")}, stdout=subprocess.DEVNULL)
+        def start_server():
+            return subprocess.Popen(
+                [sys.executable, "-m", "uvicorn", "backend.app:app", "--host", "127.0.0.1",
+                 "--port", str(port), "--workers", "1", "--lifespan", "on"],
+                env={**os.environ, "SITEGUARDS_DATA": str(root / "data")}, stdout=subprocess.DEVNULL)
+        proc = start_server()
         try:
             wait_ready(base)
             png = root / "first.png"
@@ -189,6 +191,40 @@ def run():
                 uncertain_id = p.evaluate("window.batchTestLog.find(x=>x.event==='receipt').id")
                 assert p.request.get(base + "/api/inspections/" + uncertain_id).ok
 
+                # Restart the real server on the same owned data. No accepted
+                # batch metadata in JS or a session-local cache is sufficient.
+                proc.terminate()
+                proc.wait(timeout=20)
+                proc=start_server()
+                wait_ready(base)
+                # A fresh console, after actual page reload, reconstructs the
+                # accepted slot from owned server records without any upload.
+                recovered = ctx.new_page()
+                recovered.goto(base)
+                recovered.locator("#app").wait_for(state="visible")
+                recovered.reload()
+                recovered.locator("#app").wait_for(state="visible")
+                recovery_posts = []
+                recovered.on("request",lambda req: recovery_posts.append(req.url) if req.method=="POST" and req.url.endswith("/api/inspections") else None)
+                recovered.locator("#topNew").click()
+                recovered.get_by_role("button",name="Saved batch records",exact=True).click()
+                groups = recovered.request.get(base+"/api/recorded-batches").json()
+                group = next(g for g in groups if any(r["id"]==uncertain_id for r in g["records"]))
+                assert group["count"]==2
+                assert len(group["records"])==1
+                region = recovered.locator('[data-saved-batch="'+group["id"]+'"]')
+                region.get_by_text("No accepted record found",exact=True).wait_for()
+                region.get_by_text("first.png",exact=True).wait_for()
+                recovered.get_by_role("button",name="Refresh saved records",exact=True).click()
+                region.get_by_text("No accepted record found",exact=True).wait_for()
+                assert not region.get_by_text("valid.mp4",exact=True).count()
+                assert recovery_posts==[]
+                recovered.set_viewport_size({"width":390,"height":844})
+                assert recovered.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                region.get_by_role("button",name="Open inspection",exact=True).click()
+                recovered.get_by_role("button",name="Verify stored evidence",exact=True).wait_for(timeout=60000)
+                recovered.close()
+
                 # A second signed-in tab logs out while a real receipt is held.
                 # The page clears all batch names and files, no later upload.
                 p.evaluate("window.batchTestLog=[];window.batchTestMode='hold';window.releaseBatchReceipt=null;")
@@ -212,10 +248,11 @@ def run():
                 p.locator("#authGo").click()
                 p.locator("#app").wait_for(state="visible")
                 assert p.request.get(base + "/api/inspections").json() == []
+                assert p.request.get(base + "/api/recorded-batches").json() == []
                 assert p.request.get(base + "/api/inspections/" + old_id).status == 404
                 assert not errors, errors
                 browser.close()
-            print("PASS browser recorded batch: selection bound; actual PNG and encoded MP4; invalid input rejected and unplayable MP4 failed; no false reports/reviews; serial terminal gating; 390px layout; evidence/JSON; stop remaining after accepted upload; lost receipt not retried; shared-session logout clears selection, no later upload, other account isolated.")
+            print("PASS browser recorded batch: selection bound; actual PNG and encoded MP4; invalid input rejected and unplayable MP4 failed; no false reports/reviews; serial terminal gating; 390px layout; evidence/JSON; stop remaining after accepted upload; lost receipt not retried; server-backed saved slot recovered after server restart and browser reload with no new POST; missing slot unnamed; shared-session logout clears selection, no later upload, other account isolated.")
         finally:
             proc.terminate()
             proc.wait(timeout=20)

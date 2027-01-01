@@ -1,0 +1,38 @@
+GuardSite January 2, 2027 accepted batch reconciliation validation
+Selected actual terminal output. Intentional negative-case tracebacks omitted.
+
+Python 3.12.16
+Google Chrome for Testing 151.0.7922.34
+
+Python integration and migration:
+test_saved_batch_records_scope_slots_and_deletion (test_app.Integration.test_saved_batch_records_scope_slots_and_deletion) ... ok
+test_v1_schema_retains_existing_records_after_upgrade (test_app.Migration.test_v1_schema_retains_existing_records_after_upgrade) ... ok
+Ran 25 tests in 19.990s
+OK
+
+Node policy suite (repeat verification):
+✔ warning and ten-minute escalation each fire once at their exact thresholds, with exact zone and route (19.438058ms)
+✔ fresh clear, including at the exact deadline, prevents escalation (9.4483ms)
+✔ outage before 10 minutes interrupts condition; heartbeat alone does not restore evidence; fresh observation restarts timer (2.377286ms)
+✔ a stale observation at the heartbeat deadline cannot prove clear, and simultaneous genuine heartbeat is accepted (1.120801ms)
+✔ collapse candidate is an immediate human check and never a medical assertion (0.764537ms)
+✔ freezer manual call works in fixtures without optional audio, and opted-in event deduplicates (0.85263ms)
+✔ ack stays distinct from clear and a later escalation is still independently open (2.312795ms)
+✔ routing captures panel and camera outage independently and omits false safe claims (1.944909ms)
+✔ skipping time is deterministic and snapshots cannot mutate state (20.100876ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 321.601833
+
+JavaScript syntax:
+PASS
+
+Actual Chromium workflows:
+PASS browser recorded batch: selection bound; actual PNG and encoded MP4; invalid input rejected and unplayable MP4 failed; no false reports/reviews; serial terminal gating; 390px layout; evidence/JSON; stop remaining after accepted upload; lost receipt not retried; server-backed saved slot recovered after server restart and browser reload with no new POST; missing slot unnamed; shared-session logout clears selection, no later upload, other account isolated.
+PASS Chromium: unplayable video failed without a report, account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out failure/retry, two-tab clearing, exact finding reopened, saved review prefilled, stale resolution rejected and latest acknowledgement reloaded, historical incomplete review read-only in detail and queue with prior decision preserved, held old response fenced, synthetic late camera acquisition stopped, stale read/write/logout blocked, old cookie revoked; separate full record deletion cancelled then explicitly typed and confirmed, source/report/review removed, minimal deletion marker verified.
+PASS Chromium: real unavailable primary model prevented completed report despite decodable QR; failure shown, exports absent and original/evidence hashes matched.
