@@ -1,0 +1,103 @@
+GuardSite January 2, 2027 recorded QR evaluation validation
+Selected terminal output from final actual runs (negative-case tracebacks omitted).
+
+Python 3.12.16
+Google Chrome for Testing 151.0.7922.34
+
+Python regressions:
+test_upload_provenance_privacy_review_metrics_exports (test_app.Integration.test_upload_provenance_privacy_review_metrics_exports) ... ok
+Ran 25 tests in 17.069s
+OK
+
+Node policy regressions:
+✔ warning and ten-minute escalation each fire once at their exact thresholds, with exact zone and route (12.329455ms)
+✔ fresh clear, including at the exact deadline, prevents escalation (5.92736ms)
+✔ outage before 10 minutes interrupts condition; heartbeat alone does not restore evidence; fresh observation restarts timer (2.011503ms)
+✔ a stale observation at the heartbeat deadline cannot prove clear, and simultaneous genuine heartbeat is accepted (0.576165ms)
+✔ collapse candidate is an immediate human check and never a medical assertion (0.736354ms)
+✔ freezer manual call works in fixtures without optional audio, and opted-in event deduplicates (0.898928ms)
+✔ ack stays distinct from clear and a later escalation is still independently open (1.818593ms)
+✔ routing captures panel and camera outage independently and omits false safe claims (1.77408ms)
+✔ skipping time is deterministic and snapshots cannot mutate state (60.19082ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 651.027139
+
+JavaScript syntax:
+PASS
+
+Actual Chromium workflows:
+PASS browser recorded batch: selection bound; actual PNG and encoded MP4; invalid input rejected and unplayable MP4 failed; no false reports/reviews; serial terminal gating; 390px layout; evidence/JSON; stop remaining after accepted upload; lost receipt not retried; server-backed saved slot recovered after server restart and browser reload with no new POST; missing slot unnamed; shared-session logout clears selection, no later upload, other account isolated.
+PASS Chromium: unplayable video failed without a report, account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, class-scoped exact QR evaluation and metrics JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out failure/retry, two-tab clearing, exact finding reopened, saved review prefilled, stale resolution rejected and latest acknowledgement reloaded, historical incomplete review read-only in detail and queue with prior decision preserved, held old response fenced, synthetic late camera acquisition stopped, stale read/write/logout blocked, old cookie revoked; separate full record deletion cancelled then explicitly typed and confirmed, source/report/review removed, minimal deletion marker verified.
+PASS Chromium: real unavailable primary model prevented completed report despite decodable QR; failure shown, exports absent and original/evidence hashes matched.
+
+Generated MP4 benchmark summary from actual saved output:
+{
+  "source_sha256": "5a97fa004e0d91ae000113aba52d24ac60e9df431c1be56a5c9b90f10756e127",
+  "evaluated_sampled_frames": 6,
+  "ground_truth_objects": 6,
+  "evidence_integrity": "verified",
+  "variants": {
+    "primary_only": {
+      "f1": 0.9091,
+      "fn": 1,
+      "fp": 0,
+      "mean_iou": 0.9788,
+      "precision": 1.0,
+      "recall": 0.8333,
+      "tp": 5
+    },
+    "two_pass_overlap": {
+      "f1": 0.9091,
+      "fn": 1,
+      "fp": 0,
+      "mean_iou": 0.9788,
+      "precision": 1.0,
+      "recall": 0.8333,
+      "tp": 5
+    },
+    "verifier_only": {
+      "f1": 0.9091,
+      "fn": 1,
+      "fp": 0,
+      "mean_iou": 0.9833,
+      "precision": 1.0,
+      "recall": 0.8333,
+      "tp": 5
+    }
+  },
+  "person_negative_control": {
+    "primary_only": {
+      "f1": null,
+      "fn": 0,
+      "fp": 0,
+      "mean_iou": null,
+      "precision": null,
+      "recall": null,
+      "tp": 0
+    },
+    "two_pass_overlap": {
+      "f1": null,
+      "fn": 0,
+      "fp": 0,
+      "mean_iou": null,
+      "precision": null,
+      "recall": null,
+      "tp": 0
+    },
+    "verifier_only": {
+      "f1": null,
+      "fn": 0,
+      "fp": 0,
+      "mean_iou": null,
+      "precision": null,
+      "recall": null,
+      "tp": 0
+    }
+  }
+}

@@ -130,6 +130,38 @@ class Integration(unittest.TestCase):
         r=self.client.post(ident+'/evaluate',json={'frames':[{'frame_id':out['frames'][0]['id'],'objects':[{'label':'qr','box':[.379,.300,.591,.638]}]}]})
         self.assertEqual(r.status_code,200,r.text)
         self.assertEqual(r.json()['variants']['two_pass_overlap']['tp'],1)
+        scoped={"class_scope":["qr"],"require_qr_identifier":True,"frames":[{"frame_id":out["frames"][0]["id"],"objects":[{"label":"qr","identifier":"SG-PALLET-042","box":[.379,.300,.591,.638]}]}]}
+        response=self.client.post(ident+"/evaluate",json=scoped)
+        self.assertEqual(response.status_code,200,response.text)
+        data=response.json()
+        self.assertEqual(data["sampled_frame_count"],1)
+        self.assertEqual(data["unlabeled_sampled_frames"],0)
+        self.assertEqual(data["evidence_integrity_status"],"verified")
+        self.assertEqual(data["class_scope"],["qr"])
+        self.assertEqual(data["per_frame"][out["frames"][0]["id"]]["two_pass_overlap"]["tp"],1)
+        scoped["frames"][0]["objects"][0]["identifier"]="deliberately-wrong"
+        wrong=self.client.post(ident+"/evaluate",json=scoped).json()
+        for v in wrong["variants"].values():
+            self.assertEqual((v["tp"],v["fp"],v["fn"]),(0,1,1))
+        scoped["frames"][0]["objects"][0].pop("identifier")
+        self.assertEqual(self.client.post(ident+"/evaluate",json=scoped).status_code,422)
+        scoped["require_qr_identifier"]=False
+        scoped["class_scope"]=["person"]
+        self.assertEqual(self.client.post(ident+"/evaluate",json=scoped).status_code,422)
+        scoped["frames"][0]["objects"]=[]
+        negative=self.client.post(ident+"/evaluate",json=scoped)
+        self.assertEqual(negative.status_code,200,negative.text)
+        self.assertTrue(all(v["tp"]==v["fn"]==0 for v in negative.json()["variants"].values()))
+        # A generated fixture can still produce pedestrian false positives.
+        # Compare scope to actual observations, not an assumed clean output.
+        frame_id=out["frames"][0]["id"]
+        a=out["report"]["observations"]["primary"][frame_id]
+        b=out["report"]["observations"]["verifier"][frame_id]
+        expected={"primary_only":a,"verifier_only":b,
+                  "two_pass_overlap":[x for x,y,_ in pipeline.reconcile(a,b) if x and y]}
+        for variant,predictions in expected.items():
+            self.assertEqual(negative.json()["variants"][variant]["fp"],sum(p["label"]=="person" for p in predictions))
+
     def test_evidence_integrity_detects_modified_missing_and_rejects_other_workspace(self):
         out=self.wait(self.upload())
         ident='/api/inspections/'+out['id']

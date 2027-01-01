@@ -41,7 +41,7 @@ Authorized image or short video
 | Visual observations | Two bundled OpenCV HOG/SVM person detectors; QR decoder in two preprocessing paths | Missed observations and false positives are possible. The local app can configure separate, licensed YOLO models; no PPE weights or validated PPE results ship |
 | Adjudication | Same-class pairing, overlap, QR payload matching and bounded site rules | A supported finding is a review cue, not an enforcement or regulatory decision |
 | Local exports | PDF, CSV and JSON; original files and SHA-256 retained locally | Media stays on the machine unless exported or shared by the operator |
-| Local evaluation | User-labeled frame-level precision, recall, F1 and mean IoU | Scores describe those labeled frames, not general deployment performance |
+| Local evaluation | User-labeled frame-level TP/FP/FN, precision, recall, F1 and mean IoU; optional class and exact QR identity scope | Scores describe those labeled sampled frames only, not general deployment performance |
 
 ### Walkthrough
 
@@ -90,6 +90,14 @@ Original and frame downloads are made from the same bounded temporary copy whose
 
 A successful decoder run is not enough to publish an inspection: both configured observation passes must finish without a reported detector error. A failed detector stops automatic adjudication even if another detector successfully observed a QR or person. The console marks the inspection failed, retains the original and decoded evidence for integrity checking or owner-directed removal, and requires re-upload after correcting the detector setup. It does not present partial results or export a completed report.
 
+### Research evaluation
+
+In **Research evaluation**, select a normal completed inspection and paste exhaustive ground-truth labels for the chosen sampled frames. Use normalized boxes and optional `class_scope` (for example `["qr"]` means score QR only). With `require_qr_identifier: true`, every QR truth object must include its exact identifier, and a wrong decoded identifier cannot match a correct box. Omit both options for the original all-class localization metric.
+
+The result shows TP/FP/FN, precision/recall/F1, mean matched IoU and number of annotated versus sampled frames; JSON additionally includes per-frame metrics, source SHA-256, evidence integrity status and exact supplied labels. A retained report can still be scored after media removal, but its integrity status is explicitly not verified media. The evaluation uses saved detector observations, not new inference or ground-truth verification.
+
+Generate an independent artificial 12-second QR clip and measure the actual local inspection API using `python -m tools.evaluate_recorded_qr ./test-output/recorded-qr-run` (choose a fresh folder). The benchmark uses generated pixels only, predetermined geometry and exact code labels. See `docs/JAN02-RECORDED-QR-RESULTS.json` for a measured run, including the tiny QR missed by both passes and a separate person-negative control. It is not a person-positive, PPE, field-safety or deployment benchmark.
+
 Earlier installations may have retained reports marked complete while a detector was degraded. These historical records are not deleted or rewritten. Their findings are excluded from overview totals, the console flags them, and review editing, PDF/CSV exports, inventory reconciliation and evaluation metrics are blocked. Prior saved reviews and audit history remain accessible as historical read-only records; queue rows are explicitly labeled incomplete and not clearance. JSON remains available for investigation and explicitly includes `vision_report_complete: false`. A true value only means the two observation passes reported successful completion, not continuous coverage, correctness or operational acceptance.
 
 ### Shared-console session privacy
@@ -121,6 +129,7 @@ python -m unittest discover -s tests -v
 python -m playwright install chromium
 python -m tests.browser_check
 python -m tests.browser_batch_check
+python -m tools.evaluate_recorded_qr ./test-output/recorded-qr-run
 python -m tools.generate_public_fixture demo
 python -m http.server 8000 --directory demo
 ```

@@ -1,0 +1,670 @@
+{
+  "cases": [
+    {
+      "case": "large_center",
+      "decoded": {
+        "primary": [
+          {
+            "box": [
+              0.3375,
+              0.241667,
+              0.601562,
+              0.589583
+            ],
+            "identifier": "SG-EVAL-A",
+            "provider": "OpenCV QR \u00b7 original"
+          }
+        ],
+        "verifier": [
+          {
+            "box": [
+              0.3375,
+              0.241667,
+              0.598437,
+              0.589583
+            ],
+            "identifier": "SG-EVAL-A",
+            "provider": "OpenCV QR \u00b7 independent threshold pass"
+          }
+        ]
+      },
+      "evidence_frame_sha256": "3bff7bd8b0fd8e10a1a7e80ef5c3777d0ea46ca35d4436beccb282c368a3e511",
+      "metrics": {
+        "primary_only": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": 0.9882,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        },
+        "two_pass_overlap": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": 0.9882,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        },
+        "verifier_only": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": 0.9881,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        }
+      },
+      "number": 0,
+      "objects": [
+        {
+          "box": [
+            0.3375,
+            0.24166666666666667,
+            0.6,
+            0.5916666666666667
+          ],
+          "identifier": "SG-EVAL-A",
+          "label": "qr"
+        }
+      ],
+      "person_negative_control": {
+        "primary_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "two_pass_overlap": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "verifier_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        }
+      },
+      "timestamp": 0
+    },
+    {
+      "case": "two_separated",
+      "decoded": {
+        "primary": [
+          {
+            "box": [
+              0.651563,
+              0.495833,
+              0.846875,
+              0.752083
+            ],
+            "identifier": "SG-EVAL-C",
+            "provider": "OpenCV QR \u00b7 original"
+          },
+          {
+            "box": [
+              0.104688,
+              0.245833,
+              0.3,
+              0.504348
+            ],
+            "identifier": "SG-EVAL-B",
+            "provider": "OpenCV QR \u00b7 original"
+          }
+        ],
+        "verifier": [
+          {
+            "box": [
+              0.651563,
+              0.49375,
+              0.850077,
+              0.754167
+            ],
+            "identifier": "SG-EVAL-C",
+            "provider": "OpenCV QR \u00b7 independent threshold pass"
+          },
+          {
+            "box": [
+              0.104688,
+              0.24375,
+              0.3,
+              0.504167
+            ],
+            "identifier": "SG-EVAL-B",
+            "provider": "OpenCV QR \u00b7 independent threshold pass"
+          }
+        ]
+      },
+      "evidence_frame_sha256": "d6b39b08ecd59dc1da83b76f8ff94aadc4f2b8f61701657fb7f9237b09b51d89",
+      "metrics": {
+        "primary_only": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": 0.9727,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 2
+        },
+        "two_pass_overlap": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": 0.9727,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 2
+        },
+        "verifier_only": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": 0.9841,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 2
+        }
+      },
+      "number": 12,
+      "objects": [
+        {
+          "box": [
+            0.1046875,
+            0.24375,
+            0.3015625,
+            0.50625
+          ],
+          "identifier": "SG-EVAL-B",
+          "label": "qr"
+        },
+        {
+          "box": [
+            0.6515625,
+            0.49375,
+            0.8484375,
+            0.75625
+          ],
+          "identifier": "SG-EVAL-C",
+          "label": "qr"
+        }
+      ],
+      "person_negative_control": {
+        "primary_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "two_pass_overlap": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "verifier_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        }
+      },
+      "timestamp": 2
+    },
+    {
+      "case": "blank_control",
+      "decoded": {
+        "primary": [],
+        "verifier": []
+      },
+      "evidence_frame_sha256": "5926a52f432f3a65258d338e8a25243996afde85fb3c4e8b60a0e4a9b391d7d0",
+      "metrics": {
+        "primary_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "two_pass_overlap": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "verifier_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        }
+      },
+      "number": 24,
+      "objects": [],
+      "person_negative_control": {
+        "primary_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "two_pass_overlap": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "verifier_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        }
+      },
+      "timestamp": 4
+    },
+    {
+      "case": "off_center",
+      "decoded": {
+        "primary": [
+          {
+            "box": [
+              0.659375,
+              0.077083,
+              0.854688,
+              0.3375
+            ],
+            "identifier": "SG-EVAL-D",
+            "provider": "OpenCV QR \u00b7 original"
+          }
+        ],
+        "verifier": [
+          {
+            "box": [
+              0.659375,
+              0.077083,
+              0.854688,
+              0.3375
+            ],
+            "identifier": "SG-EVAL-D",
+            "provider": "OpenCV QR \u00b7 independent threshold pass"
+          }
+        ]
+      },
+      "evidence_frame_sha256": "f46087c923c937e00979e76250aad73aca084c95c5f678ceaef6d3a7bc36daf7",
+      "metrics": {
+        "primary_only": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": 0.9842,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        },
+        "two_pass_overlap": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": 0.9842,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        },
+        "verifier_only": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": 0.9842,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        }
+      },
+      "number": 36,
+      "objects": [
+        {
+          "box": [
+            0.659375,
+            0.07708333333333334,
+            0.85625,
+            0.33958333333333335
+          ],
+          "identifier": "SG-EVAL-D",
+          "label": "qr"
+        }
+      ],
+      "person_negative_control": {
+        "primary_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "two_pass_overlap": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "verifier_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        }
+      },
+      "timestamp": 6
+    },
+    {
+      "case": "lower_contrast",
+      "decoded": {
+        "primary": [
+          {
+            "box": [
+              0.348438,
+              0.4,
+              0.54539,
+              0.660417
+            ],
+            "identifier": "SG-EVAL-E",
+            "provider": "OpenCV QR \u00b7 original"
+          }
+        ],
+        "verifier": [
+          {
+            "box": [
+              0.348438,
+              0.4,
+              0.54539,
+              0.660417
+            ],
+            "identifier": "SG-EVAL-E",
+            "provider": "OpenCV QR \u00b7 independent threshold pass"
+          }
+        ]
+      },
+      "evidence_frame_sha256": "0c1e476f64b4cabdbf397d38958399468fb105b468f7a8fb86ead0f9d99e9b6a",
+      "metrics": {
+        "primary_only": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": 0.9761,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        },
+        "two_pass_overlap": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": 0.9761,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        },
+        "verifier_only": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": 0.9761,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        }
+      },
+      "number": 48,
+      "objects": [
+        {
+          "box": [
+            0.346875,
+            0.4,
+            0.54375,
+            0.6625
+          ],
+          "identifier": "SG-EVAL-E",
+          "label": "qr"
+        }
+      ],
+      "person_negative_control": {
+        "primary_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "two_pass_overlap": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "verifier_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        }
+      },
+      "timestamp": 8
+    },
+    {
+      "case": "small_symbol",
+      "decoded": {
+        "primary": [],
+        "verifier": []
+      },
+      "evidence_frame_sha256": "f73306d0eb358966b69f9a7cf9dd51e49ddec213743dd7e2ab5aa8dc446547ab",
+      "metrics": {
+        "primary_only": {
+          "f1": 0.0,
+          "fn": 1,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": 0.0,
+          "tp": 0
+        },
+        "two_pass_overlap": {
+          "f1": 0.0,
+          "fn": 1,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": 0.0,
+          "tp": 0
+        },
+        "verifier_only": {
+          "f1": 0.0,
+          "fn": 1,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": 0.0,
+          "tp": 0
+        }
+      },
+      "number": 60,
+      "objects": [
+        {
+          "box": [
+            0.5109375,
+            0.3375,
+            0.54375,
+            0.38125
+          ],
+          "identifier": "SG-EVAL-F",
+          "label": "qr"
+        }
+      ],
+      "person_negative_control": {
+        "primary_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "two_pass_overlap": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        },
+        "verifier_only": {
+          "f1": null,
+          "fn": 0,
+          "fp": 0,
+          "mean_iou": null,
+          "precision": null,
+          "recall": null,
+          "tp": 0
+        }
+      },
+      "timestamp": 10
+    }
+  ],
+  "class_scope": [
+    "qr"
+  ],
+  "duration_seconds": 12,
+  "evaluated_sampled_frames": 6,
+  "evidence_integrity": "verified",
+  "exact_qr_identity": true,
+  "fps": 6,
+  "ground_truth_objects": 6,
+  "height": 480,
+  "iou_threshold": 0.5,
+  "limitations": [
+    "Generated pixel geometry, six sampled frames of one short MP4.",
+    "No positive pedestrian examples or PPE evaluation. Person-only negative control measures false positives on these scenes and cannot estimate person recall. No real-world, operational or safety accuracy claim.",
+    "Both QR passes use OpenCV decoding with different preprocessing; overlap is not statistically independent evidence.",
+    "The synthetic clip goes through the normal recorded-upload endpoint, not the special demo endpoint."
+  ],
+  "opencv_version": "4.13.0",
+  "person_negative_control": {
+    "primary_only": {
+      "f1": null,
+      "fn": 0,
+      "fp": 0,
+      "mean_iou": null,
+      "precision": null,
+      "recall": null,
+      "tp": 0
+    },
+    "two_pass_overlap": {
+      "f1": null,
+      "fn": 0,
+      "fp": 0,
+      "mean_iou": null,
+      "precision": null,
+      "recall": null,
+      "tp": 0
+    },
+    "verifier_only": {
+      "f1": null,
+      "fn": 0,
+      "fp": 0,
+      "mean_iou": null,
+      "precision": null,
+      "recall": null,
+      "tp": 0
+    }
+  },
+  "schema": "guardsite.generated_recorded_qr_eval.v1",
+  "source_sha256": "5a97fa004e0d91ae000113aba52d24ac60e9df431c1be56a5c9b90f10756e127",
+  "variants": {
+    "primary_only": {
+      "f1": 0.9091,
+      "fn": 1,
+      "fp": 0,
+      "mean_iou": 0.9788,
+      "precision": 1.0,
+      "recall": 0.8333,
+      "tp": 5
+    },
+    "two_pass_overlap": {
+      "f1": 0.9091,
+      "fn": 1,
+      "fp": 0,
+      "mean_iou": 0.9788,
+      "precision": 1.0,
+      "recall": 0.8333,
+      "tp": 5
+    },
+    "verifier_only": {
+      "f1": 0.9091,
+      "fn": 1,
+      "fp": 0,
+      "mean_iou": 0.9833,
+      "precision": 1.0,
+      "recall": 0.8333,
+      "tp": 5
+    }
+  },
+  "width": 640
+}

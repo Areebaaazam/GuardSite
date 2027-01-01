@@ -91,6 +91,27 @@ def run():
                 assert payload['human_reviews'][0]['note']==ack_note
                 assert payload['human_reviews'][0]['status']=='acknowledged'
                 assert payload['human_reviews'][0]['revision']==2
+                # The actual evaluation form supports an explicit class
+                # scope and identity-aware matching, and exports evidence status.
+                p.locator('nav [data-page=evaluation]').click()
+                p.locator('#evalForm [name=inspection_id]').select_option(payload["id"])
+                scoped={"class_scope":["qr"],"require_qr_identifier":True,"frames":[{"frame_id":payload["frames"][0]["id"],"objects":[{"label":"qr","identifier":"SG-PALLET-042","box":[.379,.300,.591,.638]}]}]}
+                p.locator('#evalForm [name=truth]').fill(json.dumps(scoped))
+                with p.expect_response(lambda res:res.url.endswith("/evaluate") and res.request.method=="POST") as scored_response:
+                    p.get_by_role('button',name='Compute and export metrics').click()
+                assert scored_response.value.status==200,scored_response.value.text()
+                p.get_by_text('Scope: qr.',exact=False).wait_for()
+                p.get_by_text('QR identity: exact decoded identifier',exact=False).wait_for()
+                with p.expect_download() as evaluation:
+                    p.get_by_role('link',name='Download metrics JSON').click()
+                scored=json.loads(Path(evaluation.value.path()).read_text())
+                assert scored["class_scope"]==["qr"] and scored["require_qr_identifier"] is True
+                assert scored["evidence_integrity_status"]=="verified"
+                assert scored["variants"]["two_pass_overlap"]["tp"]==1
+                assert scored["per_frame"][payload["frames"][0]["id"]]["two_pass_overlap"]["tp"]==1
+                p.locator('nav [data-page=overview]').click()
+                p.locator('[data-run="'+payload["id"]+'"]').click()
+
                 p.once('dialog',lambda dialog:dialog.dismiss())
                 p.get_by_role('button',name='Remove stored evidence media',exact=True).click()
                 assert p.locator('#evidenceBoard img').is_visible()
@@ -248,7 +269,7 @@ def run():
                 p.locator('#authGo').wait_for(state='visible')
                 p.wait_for_function("()=>!document.querySelector('#authGo').disabled")
                 b.close()
-            print('PASS Chromium: unplayable video failed without a report, account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out failure/retry, two-tab clearing, exact finding reopened, saved review prefilled, stale resolution rejected and latest acknowledgement reloaded, historical incomplete review read-only in detail and queue with prior decision preserved, held old response fenced, synthetic late camera acquisition stopped, stale read/write/logout blocked, old cookie revoked; separate full record deletion cancelled then explicitly typed and confirmed, source/report/review removed, minimal deletion marker verified.')
+            print('PASS Chromium: unplayable video failed without a report, account registration, site creation, real upload, two-pass + contradicted finding, evidence frame, digest verification, human review JSON export, class-scoped exact QR evaluation and metrics JSON export, cancelled then confirmed retention purge and retained audit report, 390px layout, sign-out failure/retry, two-tab clearing, exact finding reopened, saved review prefilled, stale resolution rejected and latest acknowledgement reloaded, historical incomplete review read-only in detail and queue with prior decision preserved, held old response fenced, synthetic late camera acquisition stopped, stale read/write/logout blocked, old cookie revoked; separate full record deletion cancelled then explicitly typed and confirmed, source/report/review removed, minimal deletion marker verified.')
         finally:
             proc.terminate();proc.wait(timeout=10)
 def run_detector_failure():

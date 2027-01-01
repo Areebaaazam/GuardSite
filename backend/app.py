@@ -12,7 +12,7 @@ from fastapi import FastAPI, Request, HTTPException, Response, UploadFile, File,
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from PIL import Image, UnidentifiedImageError
 from backend import vision, pipeline
 
@@ -1009,6 +1009,7 @@ def export(ident:str,fmt:str,request:Request):
 class GroundObject(BaseModel):
     label:str=Field(min_length=1,max_length=64)
     box:tuple[float,float,float,float]
+    identifier:str|None=Field(default=None,min_length=1,max_length=256)
     @field_validator("box")
     @classmethod
     def normalized(cls,v):
@@ -1023,14 +1024,38 @@ class GroundFrame(BaseModel):
 class GroundTruth(BaseModel):
     frames:list[GroundFrame]=Field(min_length=1,max_length=12)
     iou_threshold:float=Field(default=.5,gt=0,le=1)
+    class_scope:list[str]|None=Field(default=None,min_length=1,max_length=64)
+    require_qr_identifier:bool=False
 
-def metrics(pred,truth,threshold):
+    @model_validator(mode="after")
+    def validate_scope(self):
+        objects=[o for frame in self.frames for o in frame.objects]
+        if self.class_scope is not None:
+            if len(set(self.class_scope))!=len(self.class_scope) or any(not re.fullmatch(r"[a-z0-9_]{1,64}", x) for x in self.class_scope):
+                raise ValueError("Use distinct nonempty detector classes in class_scope.")
+            if any(o.label not in self.class_scope for o in objects):
+                raise ValueError("Every ground-truth object must belong to class_scope.")
+        if self.require_qr_identifier and (self.class_scope is not None and "qr" not in self.class_scope):
+            raise ValueError("QR identity evaluation requires qr in class_scope.")
+        if any((o.identifier is not None and (o.label!="qr" or not self.require_qr_identifier)) or
+               (self.require_qr_identifier and o.label=="qr" and not o.identifier) for o in objects):
+            raise ValueError("Exact decoded QR identity mode requires an identifier on every QR object and none on other classes.")
+        return self
+
+def metrics(pred,truth,threshold,require_qr_identifier=False):
     scored=[]; used=set(); tp=0
     for p in sorted(pred,key=lambda x: x.get("score") or 0,reverse=True):
-        m=max(((pipeline.overlap(p["box"],r["box"]),i) for i,r in enumerate(truth) if i not in used and p["label"]==r["label"]),default=(0,-1))
+        m=max(((pipeline.overlap(p["box"],r["box"]),i) for i,r in enumerate(truth) if i not in used and p["label"]==r["label"] and
+               (not require_qr_identifier or p["label"]!="qr" or p.get("identifier")==r.get("identifier"))),default=(0,-1))
         if m[0]>=threshold:
             used.add(m[1]);scored.append(m[0]);tp+=1
     return tp,len(pred)-tp,len(truth)-tp,scored
+
+def metric_summary(tp,fp,fn,values):
+    return {"tp":tp,"fp":fp,"fn":fn,"precision":round(tp/(tp+fp),4) if tp+fp else None,
+            "recall":round(tp/(tp+fn),4) if tp+fn else None,
+            "f1":round(2*tp/(2*tp+fp+fn),4) if 2*tp+fp+fn else None,
+            "mean_iou":round(sum(values)/len(values),4) if values else None}
 
 @app.post("/api/inspections/{ident}/evaluate")
 def evaluate(ident:str,body:GroundTruth,request:Request):
@@ -1042,17 +1067,29 @@ def evaluate(ident:str,body:GroundTruth,request:Request):
         raise HTTPException(422,"Ground truth must use distinct frame IDs from this inspection.")
     report=r["report"]
     if not report_complete(report):raise HTTPException(409,"Vision processing was incomplete. Evaluation metrics are unavailable.")
-    results={}
+    results={}; frame_results={entry.frame_id:{} for entry in body.frames}
     for variant in ("primary_only","verifier_only","two_pass_overlap"):
         tp=fp=fn=0; values=[]
         for entry in body.frames:
             a=report["observations"]["primary"].get(entry.frame_id,[])
             b=report["observations"]["verifier"].get(entry.frame_id,[])
             pool= (a if variant=="primary_only" else b if variant=="verifier_only" else [p for p,v,_ in pipeline.reconcile(a,b) if p and v])
-            T,F,N,scores=metrics(pool,[x.model_dump() for x in entry.objects],body.iou_threshold)
+            if body.class_scope is not None:pool=[p for p in pool if p["label"] in body.class_scope]
+            T,F,N,scores=metrics(pool,[x.model_dump() for x in entry.objects],body.iou_threshold,body.require_qr_identifier)
+            frame_results[entry.frame_id][variant]=metric_summary(T,F,N,scores)
             tp+=T;fp+=F;fn+=N;values.extend(scores)
-        results[variant]={"tp":tp,"fp":fp,"fn":fn,"precision":round(tp/(tp+fp),4) if tp+fp else None,
-          "recall":round(tp/(tp+fn),4) if tp+fn else None,"f1":round(2*tp/(2*tp+fp+fn),4) if 2*tp+fp+fn else None,
-          "mean_iou":round(sum(values)/len(values),4) if values else None}
+        results[variant]=metric_summary(tp,fp,fn,values)
+    checked=evidence_integrity(r)
+    # Evaluation is a read of the saved report, not fresh inference. Recheck
+    # auth and deletion after evidence hashing; never expose removed records.
+    if account(request)["org"]!=org:raise HTTPException(404,"Inspection not found.")
+    with db() as c:
+        current=ins_get(c,org,ident)
+        if current["retention_state"]!=r["retention_state"]:
+            raise HTTPException(409,"Evidence retention changed. Refresh before evaluating.")
     return {"inspection_id":ident,"source_sha256":r["sha"],"synthetic":r["demo"],"frame_count":len(ids),"frame_ids":ids,
-            "iou_threshold":body.iou_threshold,"labels":body.model_dump(),"variants":results,"calibration":"Not a field-safety benchmark."}
+            "sampled_frame_count":len(actual),"unlabeled_sampled_frames":len(actual)-len(ids),
+            "class_scope":body.class_scope,"require_qr_identifier":body.require_qr_identifier,
+            "iou_threshold":body.iou_threshold,"labels":body.model_dump(),"variants":results,
+            "per_frame":frame_results,"evidence_integrity_status":checked["status"],"evidence_checked_at":checked["checked_at"],
+            "calibration":"Only supplied sampled frames and scoped classes; not a field-safety benchmark."}
