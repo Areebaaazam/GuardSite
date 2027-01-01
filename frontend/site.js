@@ -9,7 +9,7 @@ const mode={"construction":"Construction","warehouse":"Warehouse","industrial":"
 const steps=["Primary inspector","Independent verifier","Safety & policy","Contradiction check","Adjudication","Final report"];
 const empty=msg=>'<div class="empty">'+e(msg)+'</div>';
 const datetime=s=>new Date(s).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"});
-const blankState=()=>({page:"overview",demo:false,user:null,sites:[],runs:[],inspection:null,selected:null,frame:null,integrity:null,records:[],siteChoice:"",zonePoints:[],draw:false});
+const blankState=()=>({page:"overview",demo:false,user:null,sites:[],runs:[],inspection:null,selected:null,frame:null,integrity:null,records:[],siteChoice:"",zonePoints:[],draw:false,batchMode:false,batch:null,intakeBusy:false});
 let state=blankState();
 let showRegister=false,socket=null,retimer=null,noticeTimer=null,stream=null,shot=null,trackingEpoch=0;
 let viewReference=null, viewEpoch=0, viewRequests=new AbortController(), evaluationURL=null, logoutReference=null;
@@ -20,6 +20,7 @@ function notice(msg){const t=$("#toast"); t.textContent=msg;t.hidden=false;clear
 function fail(err){if(!(err instanceof StaleView)&&err?.name!=="AbortError")notice(err.message);}
 function setAuthLocked(yes){for(const el of $$("#authForm input,#authForm button"))if(el.id!=="retryLogout")el.disabled=yes;}
 function resetView(){
+  if(state.batch){state.batch.cancel=true;for(const item of state.batch.items)item.file=null;}
   viewEpoch++;viewRequests.abort();viewRequests=new AbortController();
   stopCamera();stopTracking();state=blankState();viewReference=null;
   if(evaluationURL){URL.revokeObjectURL(evaluationURL);evaluationURL=null;}
@@ -43,13 +44,15 @@ async function api(path,opts={}){
   const headers={...opts.headers};
   if(viewReference)headers["X-Siteguards-View"]=viewReference;
   if(opts.body && !(opts.body instanceof FormData) && typeof opts.body!=="string"){headers["Content-Type"]="application/json";opts.body=JSON.stringify(opts.body);}
-  const r=await fetch("/api"+path,{...opts,headers,signal:viewRequests.signal,cache:"no-store"});const body=await r.json().catch(()=>({}));
+  const {timeoutMs,...fetchOpts}=opts;
+  const signal=timeoutMs?AbortSignal.any([viewRequests.signal,AbortSignal.timeout(timeoutMs)]):viewRequests.signal;
+  const r=await fetch("/api"+path,{...fetchOpts,headers,signal,cache:"no-store"});const body=await r.json().catch(()=>({}));
   requireView(epoch);
   if(!r.ok){
     if(viewReference&&(r.status===401||body.code==="session_changed")){
       resetView();notice("Your session ended. Sign in again.");throw new StaleView();
     }
-    let detail=body.detail;if(Array.isArray(detail))detail=detail.map(x=>x.msg).join("; ");throw Error(detail||"Request failed ("+r.status+")");
+    let detail=body.detail;if(Array.isArray(detail))detail=detail.map(x=>x.msg).join("; ");throw Object.assign(Error(detail||"Request failed ("+r.status+")"),{httpStatus:r.status});
   }
   return body;
 }
@@ -92,10 +95,10 @@ $("#logout").addEventListener("click",signOut);
 $("#retryLogout").addEventListener("click",signOut);
 $("#theme").addEventListener("click",()=>{const v=document.documentElement.dataset.theme==="dark"?"light":"dark";document.documentElement.dataset.theme=v;localStorage.setItem("sg-theme",v);});
 if(["light","dark"].includes(localStorage.getItem("sg-theme")))document.documentElement.dataset.theme=localStorage.getItem("sg-theme");
-$("#topNew").addEventListener("click",()=>{state.inspection=null;go("workspace");});
+$("#topNew").addEventListener("click",()=>{if(batchBusy())return notice("Finish or stop the batch before starting another inspection.");state.batchMode=false;state.batch=null;state.inspection=null;go("workspace");});
 function stopCamera(){if(stream){stream.getTracks().forEach(t=>t.stop()); stream=null;}shot=null;}
 function stopTracking(){trackingEpoch++;if(socket){socket.onmessage=socket.onclose=socket.onerror=null;socket.close();socket=null;}clearTimeout(retimer);retimer=null;}
-function go(page){if(!state.user)return;stopCamera();if(page!=="workspace")stopTracking();state.page=page;render();if(page==="workspace"&&state.inspection&&["queued","running"].includes(state.inspection.state))track(state.inspection.id);window.scrollTo(0,0);}
+function go(page){if(!state.user)return;if(batchBusy())return notice("Finish or stop the batch before leaving. You can sign out at any time.");if(page!=="workspace"){state.batchMode=false;state.batch=null;}stopCamera();if(page!=="workspace")stopTracking();state.page=page;render();if(page==="workspace"&&state.inspection&&["queued","running"].includes(state.inspection.state))track(state.inspection.id);window.scrollTo(0,0);}
 function sitesOptions(selected=""){return state.sites.map(s=>'<option value="'+e(s.id)+'" '+(s.id===selected?"selected":"")+'>'+e(s.name)+" · "+e(mode[s.mode])+'</option>').join("");}
 function bysite(id){return state.sites.find(x=>x.id===id);}
 function render(){ if(!state.user)return; const m=$("#main"); $("#crumb").textContent=names[state.page]; for(const b of $$("[data-page]")) b.setAttribute("aria-current",b.dataset.page===state.page?"page":"false");
@@ -115,9 +118,10 @@ function overview(){
     (launched?'<div class="table-scroll"><table class="table"><thead><tr><th>Evidence source</th><th>Site</th><th>State</th><th>Time</th></tr></thead><tbody>'+state.runs.map(r=>'<tr><td>'+button(r.filename,'data-run="'+e(r.id)+'"',"textbutton")+'</td><td>'+e(bysite(r.site)?.name||(r.demo?"Synthetic fixture":"Site"))+'</td><td>'+status(r.vision_report_complete===false?'degraded':r.state)+'</td><td>'+e(datetime(r.created))+'</td></tr>').join("")+'</tbody></table></div>':empty("No inspections yet. Create a site, upload media, or run the synthetic QR demo."))+'</div>';
 }
 function workspace(){
+  if(state.batchMode)return batchView();
   return state.inspection?resultView(state.inspection):
   title("New inspection","02 / EVIDENCE INTAKE","Start with an image or a short recorded clip. The verifier scans the source without seeing the primary conclusions.",
-  button("Run synthetic QR demo",'data-cmd="demo"'))+
+  '<div class="chip-row">'+button("Run synthetic QR demo",'data-cmd="demo"')+(state.sites.length?button("Recorded file batch",'data-cmd="batchStart"'):"")+'</div>')+
   (state.sites.length?
     '<form id="upForm" class="panel autoform"><div class="subhead"><h2>Source and site</h2><span class="tag">REAL UPLOAD</span></div>'+
     '<div class="inline"><label>Inspection site<select name="site_id" required>'+sitesOptions(state.siteChoice)+'</select></label><label>Zone name<input name="zone" maxlength="80" placeholder="Aisle 04" value="Unspecified"></label></div>'+
@@ -128,6 +132,106 @@ function workspace(){
     '<div id="countFields" class="inline" hidden><label>Detector class<input name="count_label" placeholder="person or qr"></label><label>Reported visible count<input name="count" type="number" min="0" max="1000"></label></div><label id="noteField" hidden>Original note<textarea name="note" placeholder="Will be stored as untrusted text, not a model instruction."></textarea></label>'+
     '<button class="primary" type="submit">Inspect evidence</button></form>':
     '<div class="panel"><h2>Create a site first</h2><p class="muted">An inspection inherits the site’s selected mode and internal policies.</p>'+button("Configure a site",'data-page="sites"',"primary")+'</div>');
+}
+// Owner-selected, bounded browser-session batch. The existing upload API is
+// authoritative: never claim a report from a local queue or retry an uncertain POST.
+const BATCH_LIMIT=8, FILE_BYTES=40*1024*1024, BATCH_BYTES=160*1024*1024;
+const batchBusy=()=>Boolean(state.batch?.active);
+const batchStateLabel={waiting:"Not uploaded",uploading:"Uploading",queued:"Queued",running:"Processing",complete:"Report ready",failed:"Inspection failed",rejected:"Upload rejected",stopped:"Not uploaded · stopped",unknown:"Outcome unconfirmed",unavailable:"Record unavailable"};
+function batchView(){
+ const b=state.batch;
+ return title("Recorded file batch","02 / EVIDENCE INTAKE","Select recorded images or clips from this device. Each is inspected separately under its own snapshot of the selected site rules.",
+  b?.active?"":button("Back to single inspection",'data-cmd="batchClose"'))+
+  (!b?'<form id="batchForm" class="panel autoform"><h2>Batch source and site</h2>'+
+   '<div class="inline"><label>Inspection site<select name="site_id" required>'+sitesOptions(state.siteChoice)+'</select></label><label>Zone name<input name="zone" maxlength="80" value="Unspecified"></label></div>'+
+   '<label>Source label<input name="source" maxlength="80" value="Recorded file batch"></label>'+
+   '<label>Recorded files (JPEG, PNG, MP4)<input required name="files" type="file" multiple accept="image/jpeg,image/png,video/mp4"></label>'+
+   '<div class="callout">Select 2–8 files; up to 40 MiB each, 160 MiB total, 3 minutes per clip. One file is uploaded and inspected at a time. No shared claim, automated review, combined safety verdict or background upload. Keep this tab open.</div>'+
+   '<button class="primary" type="submit">Start batch inspection</button></form>':
+   '<section class="panel" id="batchResults"><div class="subhead"><h2>Batch progress</h2><span class="tag">'+(b.active?"IN PROGRESS":"FINISHED")+'</span></div>'+
+   '<p role="status" aria-live="polite">'+e(b.items.filter(x=>!["waiting","uploading","queued","running"].includes(x.status)).length)+" / "+b.items.length+' settled. '+(b.cancel?"Stop requested. No further files will be sent.":"")+'</p>'+
+   '<p class="muted">A ready report is not a safety clearance. Accepted inspections remain in your normal inspection history, including failures. Stop only prevents further uploads; it does not terminate or delete an accepted inspection. Leaving this view, opening a record, refreshing or signing out discards the local batch summary.</p>'+
+   (b.active?button("Stop remaining uploads",'data-cmd="batchStop" '+(b.cancel?"disabled":""),"quiet"):"")+
+   '<div class="table-scroll"><table class="table"><thead><tr><th>File</th><th>Status</th><th>Details</th></tr></thead><tbody>'+
+   b.items.map((x,i)=>'<tr data-batch-row="'+i+'"><td>'+e(x.name)+'</td><td>'+e(batchStateLabel[x.status]||"Unknown")+'</td><td>'+e(x.detail||"")+(x.id&&!b.active?' '+button("Open inspection",'data-run="'+e(x.id)+'"',"textbutton"):"")+'</td></tr>').join("")+
+   '</tbody></table></div>'+(!b.active?button("Start another batch",'data-cmd="batchStart"',"primary"):"")+'</section>');
+}
+function renderBatch(b){
+ if(state.batch!==b||!state.batchMode||state.page!=="workspace")return;
+ const focused=document.activeElement?.dataset?.cmd==="batchStop";
+ render();
+ if(focused&&!b.cancel&&b.active)$('[data-cmd="batchStop"]')?.focus({preventScroll:true});
+}
+function discardRemaining(b){
+ b.cancel=true;
+ for(const x of b.items)if(x.status==="waiting"){x.status="stopped";x.detail="No upload was started.";x.file=null;}
+ renderBatch(b);
+}
+async function runBatch(data){
+ if(batchBusy()||state.intakeBusy)return;
+ const files=data.getAll("files");
+ if(files.length<2||files.length>BATCH_LIMIT||files.some(f=>!f.size||f.size>FILE_BYTES)||files.reduce((n,f)=>n+f.size,0)>BATCH_BYTES)
+   throw Error("Select 2–8 non-empty files, each at most 40 MiB and 160 MiB total.");
+ const options={site_id:data.get("site_id"),zone:data.get("zone"),source:data.get("source")};
+ const epoch=viewEpoch,b={active:true,cancel:false,items:files.map(f=>({name:f.name.slice(0,160),file:f,status:"waiting",detail:"",id:null}))};
+ // No file references in application storage or on the server before its turn.
+ files.length=0;data.delete("files");
+ state.batch=b;state.demo=false;stopCamera();stopTracking();renderBatch(b);
+ const active=()=>epoch===viewEpoch&&state.batch===b;
+ try{
+   for(const row of b.items){
+     if(!active()||b.cancel)break;
+     const payload=new FormData();
+     for(const [key,value] of Object.entries(options))payload.set(key,value);
+     payload.set("file",row.file);row.file=null;
+     row.status="uploading";row.detail="Sending to the local inspection server.";renderBatch(b);
+     try{
+       const receipt=await api("/inspections",{method:"POST",body:payload,timeoutMs:120000});
+       if(!active())return;
+       if(typeof receipt.id!=="string"||!/^[a-f0-9]{32}$/.test(receipt.id))throw Error("The server did not return an inspection identifier.");
+       row.id=receipt.id;
+     }catch(err){
+       if(!active())return;
+       if([400,413,415,422].includes(err?.httpStatus)){row.status="rejected";row.detail=err.message;renderBatch(b);continue;}
+       row.status="unknown";row.detail="Upload outcome could not be established. Check inspection history before retrying. "+(err.httpStatus?err.message:"");
+       discardRemaining(b);break;
+     }finally{payload.delete("file");}
+     if(!active())return;
+     const deadline=performance.now()+600000;
+     try{
+       while(active()){
+         if(performance.now()>=deadline)throw Error("Inspection confirmation timed out.");
+         const result=await api("/inspections/"+row.id,{timeoutMs:20000});
+         if(!active())return;
+         if(result.id!==row.id)throw Error("Inspection identifier changed.");
+         if(result.state==="complete"){
+           row.status=result.vision_report_complete===true?"complete":"failed";
+           row.detail=row.status==="complete"?"Both observation passes completed. Review the report.":"Vision report is incomplete; no completed finding is asserted.";
+           break;
+         }
+         if(result.state==="failed"){row.status="failed";row.detail=result.error||"No completed report.";break;}
+         if(result.state==="delete_pending"){row.status="unavailable";row.name="Record being removed";row.detail="Private content hidden.";break;}
+         if(!["queued","running"].includes(result.state))throw Error("Unknown inspection state.");
+         const detail=result.message||"Waiting for processing.";
+         if(row.status!==result.state||row.detail!==detail){row.status=result.state;row.detail=detail;renderBatch(b);}
+         await new Promise(resolve=>setTimeout(resolve,750));
+       }
+     }catch(err){
+       if(!active())return;
+       row.status="unknown";row.detail="Inspection status could not be established. Open its record or check history before retrying.";
+       discardRemaining(b);break;
+     }
+     if(!active())return;
+     renderBatch(b);
+   }
+ }finally{
+   for(const row of b.items)row.file=null;
+   if(active()){
+     for(const row of b.items)if(row.status==="waiting"){row.status="stopped";row.detail="No upload was started.";}
+     b.active=false;renderBatch(b);
+     try{await refresh();}catch(err){fail(err);}
+   }
+ }
 }
 function reviewForm(r,f){
  const saved=(r.human_reviews||[]).find(q=>q.finding===f.id);
@@ -206,7 +310,7 @@ function models(){return title("System & capabilities","07 / RUNTIME STATUS","Th
 async function loadModels(){const el=$("#modelBody");try{const m=await api("/health");if(!el?.isConnected)return;el.innerHTML='<div class="subhead"><h2>Detector registry</h2>'+status(m.local_vision)+'</div>'+
  Object.entries({...m.capabilities.bundled,...m.capabilities.optional}).map(([k,v])=>'<div class="finding"><b>'+e(k.replaceAll("_"," "))+'</b><p>'+e(typeof v==="boolean"?(v?"Configured; validated during run":"Not configured"):v)+'</p></div>').join("")+
  '<p class="muted">Not inferred: '+e(m.capabilities.unsupported.join("; "))+'</p>';}catch(err){if(el?.isConnected)el.textContent=err.message;}}
-async function openRun(id,finding=null){const epoch=viewEpoch;stopTracking();const result=await api("/inspections/"+id);requireView(epoch);state.inspection=result;state.integrity=null;state.selected=result.report?.findings.some(q=>q.id===finding)?finding:null;state.frame=null;state.draw=false;state.zonePoints=[];go("workspace");}
+async function openRun(id,finding=null){if(batchBusy())return notice("Finish or stop the batch before opening an inspection.");const epoch=viewEpoch;stopTracking();const result=await api("/inspections/"+id);requireView(epoch);state.batchMode=false;state.batch=null;state.inspection=result;state.integrity=null;state.selected=result.report?.findings.some(q=>q.id===finding)?finding:null;state.frame=null;state.draw=false;state.zonePoints=[];go("workspace");}
 function track(id){
  stopTracking();
  const epoch=viewEpoch, tracking=trackingEpoch;
@@ -262,7 +366,10 @@ document.addEventListener("click",async ev=>{
   if(ev.target.closest("#evidenceBoard")&&state.draw){const b=$("#evidenceBoard").getBoundingClientRect();state.zonePoints.push([(ev.clientX-b.left)/b.width,(ev.clientY-b.top)/b.height].map(v=>Math.round(Math.max(0,Math.min(1,v))*10000)/10000));render();return;}
   if(ev.target.closest("#history summary")&&!$("#history").open){const box=$("#history .audit");const d=await api("/inspections/"+state.inspection.id+"/history");if(box.isConnected)box.innerHTML=d.map(a=>'<p>'+e(a.action.replaceAll("_"," ")+" · "+datetime(a.stamp)+(a.detail.status?" · "+a.detail.status:"")+(a.detail.revision?" · revision "+a.detail.revision:"")+(a.detail.note?" · "+a.detail.note:""))+'</p>').join("");}
   if(!cmd)return;
-  if(cmd==="new"){state.inspection=null;go("workspace");}
+  if(cmd==="new"){if(batchBusy())return;state.batchMode=false;state.batch=null;state.inspection=null;go("workspace");}
+  if(cmd==="batchStart"){if(batchBusy()||state.intakeBusy)return;state.batchMode=true;state.batch=null;state.inspection=null;stopCamera();stopTracking();render();}
+  if(cmd==="batchClose"){if(batchBusy())return;state.batchMode=false;state.batch=null;render();}
+  if(cmd==="batchStop"){if(batchBusy())discardRemaining(state.batch);}
   if(cmd==="toggleDemo"){state.demo=!state.demo;await refresh();render();}
   if(cmd==="purgeMedia"){
     const id=state.inspection?.id,user=state.user;
@@ -306,7 +413,10 @@ document.addEventListener("click",async ev=>{
     if(epoch!==viewEpoch||state.user!==user || state.inspection?.id!==id || state.page!=="workspace")return;
     state.integrity={id,result};render();
   }
-  if(cmd==="demo"){x.disabled=true;const r=await api("/demo",{method:"POST"});state.demo=true;await openRun(r.id);}
+  if(cmd==="demo"){if(batchBusy()||state.intakeBusy)return;state.intakeBusy=true;x.disabled=true;
+    try{const r=await api("/demo",{method:"POST"});state.demo=true;await openRun(r.id);}
+    finally{if(epoch===viewEpoch)state.intakeBusy=false;}
+  }
   if(cmd==="camera"){
     if(!navigator.mediaDevices?.getUserMedia)throw Error("Webcam access requires HTTPS or localhost.");
     const v=$("#cam");const acquired=await navigator.mediaDevices.getUserMedia({video:true,audio:false});
@@ -337,18 +447,23 @@ document.addEventListener("change",async ev=>{
   try{const selected=a.value;const d=await api("/inspections/"+selected+"/inventory");requireView(epoch);if(!o.isConnected||a.value!==selected)return;o.innerHTML=d.length?'<div class="table-scroll"><table class="table"><thead><tr><th>QR</th><th>Expected</th><th>Best visible count</th><th>Status</th></tr></thead><tbody>'+d.map(r=>'<tr><td>'+e(r.identifier)+'</td><td>'+e(r.expected??"—")+'</td><td>'+e(r.observed_best_frame)+'</td><td>'+status(r.classification)+'</td></tr>').join("")+'</tbody></table></div>':empty("No inventory or verified QR observations.");}catch(err){fail(err);}}
 });
 document.addEventListener("submit",async ev=>{
- const epoch=viewEpoch;const form=ev.target;if(!state.user||!["upForm","siteForm","ruleForm","reviewForm","inventoryForm","evalForm"].includes(form.id))return;
+ const epoch=viewEpoch;const form=ev.target;if(!state.user||!["upForm","batchForm","siteForm","ruleForm","reviewForm","inventoryForm","evalForm"].includes(form.id))return;
  ev.preventDefault();const data=new FormData(form);const b=$('button[type="submit"]',form);b.disabled=true;
  try{
   if(form.id==="siteForm"){let s=await api("/sites",{method:"POST",body:Object.fromEntries(data)});await refresh();state.siteChoice=s.id;render();notice("Site created.");}
   if(form.id==="ruleForm"){await api("/sites/"+state.siteChoice+"/rules",{method:"PUT",body:JSON.parse(data.get("rules"))});await refresh();render();notice("Rule version saved.");}
+  if(form.id==="batchForm"){await runBatch(data);}
   if(form.id==="upForm"){
+    if(batchBusy()||state.intakeBusy)return;
+    state.intakeBusy=true;
+    try{
     if(shot)data.set("file",shot,"webcam.png");
     if(!data.get("file")?.size)throw Error("Choose a file or capture a webcam snapshot.");
     const type=data.get("type");data.delete("type");
     if(type!=="count"){data.delete("count");data.delete("count_label");}else if(!data.get("count_label")||data.get("count")==="")throw Error("Enter a class and a count.");
     if(type!=="manual")data.delete("note");
     const r=await api("/inspections",{method:"POST",body:data});state.demo=false;await openRun(r.id);
+    }finally{if(epoch===viewEpoch)state.intakeBusy=false;}
   }
   if(form.id==="reviewForm"){
     const ident=state.inspection.id,finding=form.dataset.id;

@@ -25,3 +25,6 @@ label{display:grid;gap:6px;font-size:.84rem;font-weight:650;color:var(--muted);m
 
 .rail nav .alerts-entry{justify-content:flex-start;gap:8px;white-space:nowrap;background:transparent;color:var(--muted)}
 .rail nav .alerts-entry:hover{color:var(--cyan);text-decoration:none}
+
+/* Batch filenames and server details may be long; keep mobile layout bounded. */
+#batchResults td{overflow-wrap:anywhere;max-width:380px} #batchResults .table{min-width:0} #batchResults .table td:first-child{min-width:100px} #batchResults [role=status]{font-weight:650}
